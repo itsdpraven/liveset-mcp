@@ -18,14 +18,28 @@ It is one small program written in Rust that speaks [MCP](https://modelcontextpr
 
 ## Install
 
-You need Live 11 or 12 (any edition that allows control surfaces) and, for now, [Rust](https://rustup.rs) to build it. Ready-made programs are on the [releases page](https://github.com/itsdpraven/liveset-mcp/releases).
+You need Live 11 or 12 (any edition that allows control surfaces). It has been used with Live 12.4 on Windows. On a Mac only the automatic tests have run so far, not a real Live.
+
+**Ready-made:** download the program for your system from the [releases page](https://github.com/itsdpraven/liveset-mcp/releases), rename it to `liveset-mcp` (`liveset-mcp.exe` on Windows) and put it in a folder on your PATH. The programs are not signed, so your system may warn you. On a Mac, allow it to run first:
+
+```sh
+chmod +x liveset-mcp
+xattr -d com.apple.quarantine liveset-mcp
+```
+
+**Or build it** with [Rust](https://rustup.rs):
 
 ```sh
 cargo install --git https://github.com/itsdpraven/liveset-mcp
+```
+
+Then connect it to Live:
+
+```sh
 liveset-mcp install
 ```
 
-The second line puts a small script into Live's User Library. If yours is not in the usual place, name it: `liveset-mcp install "D:\Music\User Library"`.
+This puts a small script into Live's User Library. If yours is not in the usual place, name it: `liveset-mcp install "D:\Music\User Library"`.
 
 Then:
 

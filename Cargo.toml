@@ -1,0 +1,25 @@
+[package]
+name = "liveset-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Lets an AI assistant work inside Ableton Live: read and edit the set, and listen to what it did"
+license = "MIT"
+repository = "https://github.com/itsdpraven/liveset-mcp"
+keywords = ["ableton", "mcp", "music", "midi", "audio"]
+categories = ["multimedia::audio", "command-line-utilities"]
+exclude = [".github"]
+
+[dependencies]
+anyhow = "1.0.105"
+ebur128 = "0.1.11"
+hound = "3.5.1"
+realfft = "3.5.1"
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "server", "client", "macros", "transport-io"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "io-util"] }
+
+[profile.release]
+strip = true
+lto = "thin"

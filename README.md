@@ -88,6 +88,7 @@ Times are in beats from the start of the song: bar 1 is beat 0, and in 4/4 bar 3
 - **Save.** Live gives scripts no command for it. Press Ctrl+S or Cmd+S yourself.
 - Change automation that is already in the arrangement, or write it there directly.
 - Use Live's export window. `listen` with a folder gives WAV files instead, in real time.
+- Line up recordings of the main output or of return tracks to the sample. They start later by Live's latency, for example when a track has a negative delay or a plug-in looks ahead. Normal tracks are recorded exactly in place.
 - Work while Live shows a notice that has to be clicked away. The error says so.
 
 ## How it works

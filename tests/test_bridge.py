@@ -97,8 +97,12 @@ class Client:
         self.s.sendall(secret.encode() + b"\n")
 
     def ask(self, **q):
-        self.s.sendall(json.dumps(q).encode() + b"\n")
-        line = self.f.readline()
+        """The answer, or None when the script hung up (politely or not)."""
+        try:
+            self.s.sendall(json.dumps(q).encode() + b"\n")
+            line = self.f.readline()
+        except ConnectionError:
+            return None
         return json.loads(line) if line else None
 
 

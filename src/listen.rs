@@ -79,14 +79,14 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
     let files = result?;
 
     // Live lets go of the files once the tracks are gone.
-    let mut out = Map::new();
-    for (track, file) in wish.tracks.iter().zip(&files) {
+    let seconds = wish.beats * 60.0 / song["tempo"].as_f64().unwrap_or(120.0);
+    let one = |track: &Track, file: &Path| -> Result<Value> {
         let kept = match &wish.folder {
             Some(f) => f.join(format!("{}.wav", safe(&track.name))),
             None => std::env::temp_dir().join(format!("liveset-mcp-{}-{}.wav", std::process::id(), safe(&track.name))),
         };
         take(file, &kept)?;
-        let heard = Sound::read(&kept, 0.0, Some(wish.beats * 60.0 / song["tempo"].as_f64().unwrap_or(120.0)));
+        let heard = Sound::read(&kept, 0.0, Some(seconds));
         if wish.folder.is_none() {
             let _ = std::fs::remove_file(&kept);
         }
@@ -94,7 +94,23 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
         if wish.folder.is_some() {
             shown["file"] = json!(kept);
         }
-        out.insert(track.name.clone(), shown);
+        Ok(shown)
+    };
+    // A few at a time: measuring is quick work for several cores, but a long song takes memory.
+    let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
+    let mut out = Map::new();
+    let all: Vec<(&Track, &PathBuf)> = wish.tracks.iter().zip(&files).collect();
+    for group in all.chunks(workers) {
+        let measured: Vec<Result<Value>> = std::thread::scope(|s| {
+            let running: Vec<_> = group.iter().map(|&(t, f)| s.spawn(|| one(t, f))).collect();
+            running
+                .into_iter()
+                .map(|r| r.join().unwrap_or_else(|_| bail!("measuring failed")))
+                .collect()
+        });
+        for ((track, _), m) in group.iter().zip(measured) {
+            out.insert(track.name.clone(), m?);
+        }
     }
     Ok(json!({"from beat": from, "beats": wish.beats, "tracks": out}))
 }

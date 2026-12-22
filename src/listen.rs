@@ -158,6 +158,7 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
         set("song", "back_to_arranger", false),
         set("song", "clip_trigger_quantization", if early { 4 } else { 0 }),
         set("song", "start_time", start),
+        set("song", "current_song_time", start),
     ]);
     live.ops(setup)?;
     // A new input's channels appear a moment after it is chosen.
@@ -178,7 +179,8 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
         // Live needs a moment to connect new tracks and is silent until then. Further into the
         // song the extra bar covers that; at the very start there is nothing before it.
         sleep(Duration::from_millis(1500));
-        live.ops(fire.chain([play]).collect())?;
+        // Play first: firing a slot while Live is stopped would start it wherever it stopped last.
+        live.ops(std::iter::once(play).chain(fire).collect())?;
     }
     let until = from + wish.beats + 0.5;
     let begun = live.get("song/current_song_time")?.as_f64().unwrap_or(-1.0);

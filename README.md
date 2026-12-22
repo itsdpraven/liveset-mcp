@@ -105,6 +105,7 @@ It runs on Live's own thread about ten times a second, where Live's objects may 
 ```sh
 cargo test                        # against a pretend Live, no Live needed
 python -I tests/test_bridge.py    # the script, with stand-ins for Live's modules
+python -I tests/with_live.py target/release/liveset-mcp   # every tool in a real Live, in a new empty set
 ```
 
 After changing `bridge/__init__.py`, run `liveset-mcp install` and restart Live.

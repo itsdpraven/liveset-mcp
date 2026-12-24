@@ -24,11 +24,12 @@ import time
 import Live
 from _Framework.ControlSurface import ControlSurface
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_LINE = 32 * 1024 * 1024
 MAX_CLIENTS = 4
 TICK_BUDGET = 0.060  # seconds of Live's main thread one tick may use for follow-up requests
 LINGER = 0.006  # how long to wait for the next request of a client that is mid-conversation
+READS = ("hello", "get", "list", "dir", "manual", "notes", "text", "curve", "job")  # operations that change nothing
 
 
 def session_file():
@@ -43,11 +44,18 @@ def create_instance(c_instance):
     return LivesetMCP(c_instance)
 
 
+# Live's own little objects that a call may need as an argument: {"new": "Clip.WarpMarker", "with": {...}}
+MAKES = ("Clip.WarpMarker", "Clip.MidiNoteSpecification", "Envelope.EnvelopeEvent")
+NOTE_FIELDS = ("pitch", "start_time", "duration", "velocity", "mute", "probability", "velocity_deviation", "release_velocity")
+
+
 class Refused(Exception):
     """A request that makes no sense; the message goes back to the client."""
 
 
 class LivesetMCP(ControlSurface):
+    _job = None  # something that takes longer than one moment, see _start
+
     def __init__(self, c_instance):
         super(LivesetMCP, self).__init__(c_instance)
         self._server = None
@@ -77,6 +85,8 @@ class LivesetMCP(ControlSurface):
         os.replace(fresh, path)
 
     def disconnect(self):
+        if self._job is not None and self._job["timer"] is not None:
+            self._finish("Live closed the set")
         for c in list(self._clients):
             self._drop(c)
         if self._server is not None:
@@ -174,7 +184,7 @@ class LivesetMCP(ControlSurface):
         """One request holds one operation or a list ("ops"). A list is one step in Live's undo history."""
         ops = req.get("ops")
         ops = [req] if ops is None else ops
-        changes = any(o.get("op") not in ("hello", "get", "list", "dir", "notes", "text", "history") for o in ops)
+        changes = any(o.get("op") not in READS + ("history", "reload") for o in ops)
         song = self.song()
         if changes:
             song.begin_undo_step()
@@ -215,6 +225,27 @@ class LivesetMCP(ControlSurface):
         names = [n for n in dir(self._at(o["path"])) if not n.startswith("_")]
         return sorted(n for n in names if not n.endswith(("_listener", "_has_listener")))
 
+    def _op_manual(self, o):
+        """What Live itself says about an object, or about the classes of a module: {name: [kind, text]}."""
+        if "path" in o:
+            return manual(type(self._at(o["path"])))
+        x = Live
+        for name in [n for n in o.get("of", "").split(".") if n]:
+            x = getattr(x, public(name))
+        if isinstance(x, type):
+            return manual(x)
+        return {n: ["class" if isinstance(getattr(x, n), type) else "module", ""] for n in dir(x) if not n.startswith("_")}
+
+    def _op_reload(self, o):
+        """Takes over a newer version of this file, as `liveset-mcp install` puts it beside Live. Saves restarting Live."""
+        path = os.path.splitext(__file__)[0] + ".py"
+        with open(path, encoding="utf-8") as f:
+            code = compile(f.read(), path, "exec")
+        # In this module's own place, so that Live also gets the new class when it opens the next set.
+        exec(code, globals())
+        self.__class__ = LivesetMCP
+        return VERSION
+
     def _op_set(self, o):
         name = public(o["field"])
         setattr(self._at(o["path"]), name, self._value(o["value"]))
@@ -232,7 +263,21 @@ class LivesetMCP(ControlSurface):
     def _op_notes(self, o):
         c = self._at(o["path"])
         found = c.get_notes_extended(o.get("from_pitch", 0), o.get("pitch_span", 128), o.get("from_time", 0.0), o.get("time_span", max(c.length, c.end_marker, c.loop_end) + 1.0))
+        if o.get("whole"):
+            return [{f: plain(getattr(n, f)) for f in ("note_id",) + NOTE_FIELDS} for n in found]
         return [[n.pitch, n.start_time, n.duration, n.velocity, bool(n.mute), n.probability] for n in found]
+
+    def _op_change_notes(self, o):
+        """notes = [{"note_id": 7, "velocity": 90.0, ...}, ...]: these notes change and stay the same notes."""
+        c = self._at(o["path"])
+        wanted = {n["note_id"]: n for n in o["notes"]}
+        found = c.get_notes_by_id(tuple(wanted))
+        for n in found:
+            for f in NOTE_FIELDS:
+                if f in wanted[n.note_id]:
+                    setattr(n, f, wanted[n.note_id][f])
+        c.apply_note_modifications(found)
+        return len(found)
 
     def _op_add_notes(self, o):
         """notes = [[pitch, start, duration, velocity, muted, probability], ...]; the last two may be left out."""
@@ -258,18 +303,264 @@ class LivesetMCP(ControlSurface):
         raise Refused("%r is not one of: %s" % (o["name"], ", ".join(r.display_name for r in options)))
 
     def _op_envelope(self, o):
-        """Automation inside a session clip: steps = [[start, length, value], ...] for the knob at "knob"."""
+        """Automation inside a session clip for the knob at "knob": steps = [[start, length, value], ...]
+        or points = [[beat, value], ...] with straight lines between them."""
         clip, knob = self._at(o["path"]), self._at(o["knob"])
         if o.get("clear", True):
             clip.clear_envelope(knob)
-        if not o["steps"]:
-            return 0
-        e = clip.automation_envelope(knob) or clip.create_automation_envelope(knob)
-        if e is None:
-            raise Refused("Live has no clip automation for this knob here (it only works in session clips)")
-        for start, length, value in o["steps"]:
-            e.insert_step(float(start), float(length), float(value))
-        return len(o["steps"])
+        return draw(clip, knob, o)
+
+    def _op_draw(self, o):
+        """Automation in the arrangement: lanes = [{"knob": path, "points": [[beat, value], ...]}, ...] for the beats
+        from "from" to "to" of the track at "path".
+
+        Live only lets scripts draw inside session clips. But a session clip that is copied into the arrangement
+        brings its automation along, and that stays when the clip is deleted. The clips that were there are kept
+        aside meanwhile and put back."""
+        track, song = self._at(o["path"]), self.song()
+        start, end = float(o["from"]), float(o["to"])
+        slots = list(track.clip_slots)
+        if track.is_foldable or not slots:
+            raise Refused("only MIDI and audio tracks can hold clips")
+        empty = next((s for s in slots if not s.has_clip), None)
+        added = empty is None
+        if added:
+            song.create_scene(-1)
+            empty = track.clip_slots[len(track.clip_slots) - 1]
+        far = Far(self, [track], end)
+        try:
+            if track.has_midi_input:
+                empty.create_clip(end - start)
+            else:
+                empty.create_audio_clip(o["silence"])
+                empty.clip.warping = True
+                empty.clip.looping = True
+                empty.clip.loop_start = 0.0
+                empty.clip.loop_end = end - start
+            clip = empty.clip
+            if abs(clip.length - (end - start)) > 0.001:
+                raise Refused("Live made a clip of %s beats instead of %s" % (clip.length, end - start))
+            for lane in o["lanes"]:
+                draw(clip, self._at(lane["knob"]), {"points": [[p[0] - start, p[1]] for p in lane["points"]]})
+            kept = [(far.keep(track, c), c.start_time) for c in list(track.arrangement_clips) if c.start_time < end and c.end_time > start]
+            track.delete_clip(track.duplicate_clip_to_arrangement(clip, start))
+            for c, at in kept:
+                track.duplicate_clip_to_arrangement(c, at)
+        finally:
+            far.clean()
+            if empty.has_clip:
+                empty.delete_clip()
+            if added:
+                song.delete_scene(len(song.scenes) - 1)
+        return True
+
+    def _op_pieces(self, o):
+        """Cuts, moves and copies in the arrangement: take = [[from, to, destination], ...] makes a copy of that part
+        of the clip at "path" at each destination, on the track at "to" if given. With "move" the clip itself goes."""
+        clip = self._at(o["path"])
+        track = clip.canonical_parent
+        target = self._at(o["to"]) if o.get("to") else track
+        start, end = clip.start_time, clip.end_time
+        far = Far(self, [track, target], max([t[2] + t[1] - t[0] for t in o["take"]] or [0.0]))
+        try:
+            parts = []
+            for a, b, to in o["take"]:
+                a, b = max(float(a), start), min(float(b), end)
+                if b - a < 0.0001:
+                    raise Refused("the clip goes from %s to %s; there is nothing of it between %s and %s" % (start, end, a, b))
+                parts.append((far.keep(target, clip, a, b), float(to)))
+            if o.get("move"):
+                track.delete_clip(clip)
+            return [plain(target.duplicate_clip_to_arrangement(c, to).start_time) for c, to in parts]
+        finally:
+            far.clean()
+
+    def _op_gain(self, o):
+        """Sets "gain" of an audio clip or a sample to the decibels Live shows."""
+        x, low, high = self._at(o["path"]), 0.0, 1.0
+        for _ in range(24):
+            x.gain = (low + high) / 2
+            text = x.gain_display_string
+            text = text() if callable(text) else text
+            try:
+                now = float(text.split()[0].replace("\u2212", "-"))
+            except ValueError:
+                now = -1000.0  # Live writes -inf
+            low, high = (x.gain, high) if now < o["db"] else (low, x.gain)
+        text = x.gain_display_string
+        return text() if callable(text) else text
+
+    # --- things that take a while ------------------------------------------------------
+
+    def _start(self, step, end, every):
+        """Calls step() every few milliseconds until it returns False, then end()."""
+        if self._job is not None and self._job["timer"] is not None:
+            raise Refused("something else is still going on")
+        self._job = {"end": end, "error": None, "result": None}
+
+        def tick():
+            try:
+                if step() is False:
+                    self._finish(None)
+            except Exception as e:
+                self._finish("%s: %s" % (type(e).__name__, e))
+
+        self._job["timer"] = Live.Base.Timer(callback=tick, interval=every, repeat=True)
+        self._job["timer"].start()
+
+    def _finish(self, error):
+        job = self._job
+        job["timer"].stop()
+        job["timer"] = None
+        job["error"] = error
+        try:
+            job["result"] = job["end"]()
+        except Exception as e:
+            job["error"] = error or "%s: %s" % (type(e).__name__, e)
+
+    def _op_job(self, o):
+        """How far the last curve or ride is."""
+        if self._job is None:
+            raise Refused("nothing was started")
+        if self._job["timer"] is not None:
+            return {"running": True, "at": self.song().current_song_time}
+        if self._job["error"]:
+            raise Refused(self._job["error"])
+        return {"running": False, "result": self._job["result"]}
+
+    def _op_curve(self, o):
+        """What knobs do in the arrangement: goes to every beat of "times" while Live is stopped and reads them.
+        Live needs a moment to follow, so this is a job. Its result: [[value, text] of every knob] for every time."""
+        song, knobs, times, out = self.song(), [self._at(k) for k in o["knobs"]], [float(t) for t in o["times"]], []
+        if song.is_playing:
+            raise Refused("Live is playing; stop it first")
+        was, turn = song.current_song_time, [0]
+
+        def step():
+            i = turn[0]
+            turn[0] += 1
+            if i:
+                out.append([[k.value, k.str_for_value(k.value)] for k in knobs])
+            if i == len(times):
+                return False
+            song.current_song_time = times[i]
+
+        def end():
+            song.current_song_time = was
+            return out
+
+        self._start(step, end, 12)
+        return True
+
+    def _op_cues(self, o):
+        """Adds and removes locators: add = [[beat, name], ...], remove = [beat, ...]. Live only does this at the play
+        position and follows it with a delay, so this is a job."""
+        song = self.song()
+        if song.is_playing:
+            raise Refused("Live is playing; stop it first")
+        todo = [(float(b), None) for b in o.get("remove", [])] + [(float(b), n) for b, n in o.get("add", [])]
+        was, turn = song.current_song_time, [0]
+        there = lambda beat: next((c for c in song.cue_points if abs(c.time - beat) < 0.001), None)
+
+        def step():
+            i, part = divmod(turn[0], 3)
+            turn[0] += 1
+            if i == len(todo):
+                return False
+            beat, name = todo[i]
+            if part == 0:
+                song.current_song_time = beat
+            elif part == 1 and (there(beat) is None) == (name is not None):
+                song.set_or_delete_cue()
+            elif part == 2 and name is not None:
+                if there(beat) is None:
+                    raise Refused("Live did not add a section at beat %s" % beat)
+                there(beat).name = name
+
+        def end():
+            song.current_song_time = was
+
+        self._start(step, end, 12)
+        return True
+
+    def _op_ride(self, o):
+        """Records knob movements into the arrangement while it plays from "from" to "to": the way for the main track,
+        returns and groups, which cannot hold clips. lanes as in draw. Nobody hears it."""
+        song, start, end = self.song(), float(o["from"]), float(o["to"])
+        lanes = [(self._at(l["knob"]), l["points"]) for l in o["lanes"]]
+        if song.is_playing or song.record_mode:
+            raise Refused("Live is playing or recording; stop it first")
+        if all(k.automation_state == 0 for k, _ in lanes):
+            # Without older automation Live would hold the first and the last value for the rest of the song, so
+            # the ride starts a little earlier and ends a little later, with the knob where it was.
+            early, late = max(0.0, start - 0.5), end + 0.5
+            lanes = [(k, ([[early, k.value], [start, k.value]] if start > 0 else []) + p + [[end, k.value], [late, k.value]]) for k, p in lanes]
+            start, end = early, late
+        tracks = list(song.tracks)
+        keep = [(song, f, getattr(song, f)) for f in ("loop", "punch_in", "punch_out", "metronome", "start_time", "current_song_time", "session_automation_record")]
+        keep += [(t, "arm", t.arm) for t in tracks if t.can_be_armed] + [(t, "solo", t.solo) for t in tracks + list(song.return_tracks)]
+        # Only a silent track is on solo: mutes and volumes would be recorded, solo is not.
+        song.create_audio_track(-1)
+        silent = song.tracks[len(song.tracks) - 1]
+        for t in tracks + list(song.return_tracks):
+            t.solo = False
+            if t in tracks and t.can_be_armed:
+                t.arm = False
+        silent.solo = True
+        for f, v in (("loop", False), ("punch_in", False), ("punch_out", False), ("metronome", False), ("start_time", start), ("current_song_time", start)):
+            setattr(song, f, v)
+        for knob, points in lanes:
+            knob.value = at(points, start)
+        state = {"playing": False, "turn": 0}
+        jumps = {q[0] for _, points in lanes for p, q in zip(points, points[1:]) if p[0] == q[0]}
+
+        def step():
+            state["turn"] += 1
+            if state["turn"] < 8:  # the new track and the solo need a moment
+                return None
+            if not state["playing"]:
+                state["playing"] = True
+                song.session_automation_record = True
+                song.record_mode = True
+                for knob, _ in lanes:
+                    knob.begin_gesture()
+                song.start_playing()
+                # Only a change is recorded, so there has to be one at the very start.
+                for knob, points in lanes:
+                    v, bit = at(points, start), (knob.max - knob.min) * 0.001
+                    knob.value = v - bit if v - bit >= knob.min else v + bit
+                    knob.value = v
+                return None
+            now, called = song.current_song_time, time.time()
+            if now >= end or (state["turn"] > 30 and not song.is_playing):
+                return False
+            # Live only calls about every 80 ms, so a jump that is due before the next call is waited for.
+            soon = min(end, now + 0.09 * song.tempo / 60.0)
+            for beat in [now] + sorted(j for j in jumps if now < j < soon):
+                time.sleep(max(0.0, (beat - song.current_song_time) * 60.0 / song.tempo - (time.time() - called)))
+                for knob, points in lanes:
+                    v = at(points, beat)
+                    if knob.value != v:
+                        knob.value = v
+
+        def finish():
+            for knob, points in lanes:
+                if state["playing"]:
+                    knob.end_gesture()
+            reached = song.current_song_time
+            song.stop_playing()
+            song.record_mode = False
+            song.session_automation_record = False
+            silent.solo = False
+            song.delete_track(list(song.tracks).index(silent))
+            for x, f, v in keep:
+                if getattr(x, f) != v:
+                    setattr(x, f, v)
+            song.re_enable_automation()
+            return {"recorded to": reached}
+
+        self._start(step, finish, 2)
+        return True
 
     def _op_history(self, o):
         """undo or redo; not a step in the undo history itself."""
@@ -306,11 +597,72 @@ class LivesetMCP(ControlSurface):
             return self._at(v["path"])
         if isinstance(v, dict) and "tuple" in v:
             return tuple(self._value(q) for q in v["tuple"])
+        if isinstance(v, dict) and v.get("new") in MAKES:
+            module, kind = v["new"].split(".")
+            return getattr(getattr(Live, module), kind)(**{public(k): self._value(q) for k, q in v.get("with", {}).items()})
         return v
 
     def _fields(self, x, names):
         """Field names as in pluck. "knob@text" gives a knob's value the way Live shows it."""
         return {n: shown(pluck(x, n[:-5]) if n != "@text" else x) if n.endswith("@text") else plain(pluck(x, n)) for n in names}
+
+
+class Far:
+    """A place behind the end of the arrangement where clips can wait or be cut without touching anything."""
+
+    def __init__(self, script, tracks, end):
+        ends = [c.end_time for t in tracks for c in t.arrangement_clips] + [end, script.song().last_event_time]
+        self.at = (int(max(ends)) // 4 + 8) * 4.0
+        self.mine = []
+
+    def keep(self, track, clip, start=None, end=None):
+        """A copy of a clip, or of the part between two beats. Whatever is put on top of a clip cuts it, so the ends
+        are cut off with copies of the clip itself: that works for every kind of clip, looped or not."""
+        first, last = clip.start_time, clip.end_time
+        start, end, size = first if start is None else start, last if end is None else end, last - first
+        at = (int(self.at + size) // 4 + 2) * 4.0
+        self.at = at + 2 * size
+        self.mine.append((track, at - size, self.at))
+        copy = track.duplicate_clip_to_arrangement(clip, at)
+        if end < last:
+            track.delete_clip(track.duplicate_clip_to_arrangement(clip, at + end - first))
+        if start > first:
+            track.delete_clip(track.duplicate_clip_to_arrangement(clip, at + start - first - size))
+            copy = next(c for c in track.arrangement_clips if abs(c.start_time - (at + start - first)) < 0.001)
+        return copy
+
+    def clean(self):
+        for track, start, end in self.mine:
+            for c in [c for c in track.arrangement_clips if start <= c.start_time < end]:
+                track.delete_clip(c)
+
+
+def at(points, beat):
+    """The height of a line through [[beat, value], ...] at one beat. Two points at the same beat are a jump."""
+    before = points[0]
+    for p in points:
+        if p[0] > beat:
+            if p[0] == before[0] or beat < before[0]:
+                return p[1]
+            return before[1] + (p[1] - before[1]) * (beat - before[0]) / (p[0] - before[0])
+        before = p
+    return before[1]
+
+
+def draw(clip, knob, o):
+    if not o.get("steps") and not o.get("points"):
+        return 0
+    e = clip.automation_envelope(knob) or clip.create_automation_envelope(knob)
+    if e is None:
+        raise Refused("Live has no automation for this knob here")
+    for start, length, value in o.get("steps", []):
+        e.insert_step(float(start), float(length), float(value))
+    points = o.get("points", [])
+    if points:
+        e.delete_events_in_range(-1.0, clip.length + 1.0)
+    for beat, value in points:
+        e.create_event(Live.Envelope.EnvelopeEvent(time=float(beat), value=float(value)))
+    return len(o.get("steps", [])) + len(points)
 
 
 def public(name):
@@ -340,6 +692,21 @@ def shown(knob):
     return knob.str_for_value(knob.value)
 
 
+def manual(kind):
+    """Names, kinds and the text Live's makers wrote. "C++ signature" lines only repeat the first line."""
+    out = {}
+    for name in dir(kind):
+        if name.startswith("_") or name.endswith("_listener"):
+            continue
+        member = getattr(kind, name)
+        what = "value" if isinstance(member, property) else "class" if isinstance(member, type) else "method"
+        if what == "value" and member.fset is not None:
+            what = "value, can be set"
+        text = (member.__doc__ or "").split("C++ signature")[0]
+        out[name] = [what, "" if what == "class" else " ".join(text.split())]
+    return out
+
+
 def plain(v):
     """Live's values as something JSON can carry."""
     if v is None or isinstance(v, (bool, str)):
@@ -347,7 +714,7 @@ def plain(v):
     if isinstance(v, int):
         return int(v)
     if isinstance(v, float):
-        return v if v == v and abs(v) != float("inf") else None
+        return round(v, 7) if v == v and abs(v) != float("inf") else None
     if isinstance(v, dict):
         return {str(k): plain(q) for k, q in v.items()}
     if hasattr(v, "__iter__"):

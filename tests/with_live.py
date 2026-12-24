@@ -1,6 +1,7 @@
-"""Tries every tool in a real, running Live: python -I tests/with_live.py path/to/liveset-mcp
+"""Tries every tool in a real, running Live: python -I tests/with_live.py path/to/liveset-mcp [part ...]
 
-Only works in a new, never saved set, so that nobody's song is used for testing. It is silent.
+The parts are sound, editing and (Windows) window; all of them if none is named. Only works in a new, never saved
+set, so that nobody's song is used for testing. It is silent.
 """
 import json
 import math
@@ -9,16 +10,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 
 PROGRAM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "liveset-mcp"
-used = set()
+PARTS = sys.argv[2:] or ["sound", "editing"] + ["window"] * (sys.platform == "win32")
 
 
 def run(tool, **args):
-    used.add(tool)
     r = subprocess.run([PROGRAM, "call", tool, json.dumps(args)], capture_output=True, text=True, encoding="utf-8")
-    return (json.loads(r.stdout), None) if r.returncode == 0 else (None, r.stderr.strip())
+    if r.returncode:
+        return None, r.stderr.strip()
+    return (r.stdout if tool == "screen" else json.loads(r.stdout)), None
 
 
 def do(tool, **args):
@@ -37,121 +40,313 @@ def near(a, b, by):
     assert abs(a - b) <= by, "%s should be %s" % (a, b)
 
 
-start = do("overview")
-if start["file"] or start["playing"]:
-    sys.exit("Open a new, empty set first. This test does not touch saved sets.")
-print("Live", start["live"])
-tracks = len(start["tracks"])
+def empty_set():
+    now = do("overview")
+    if now["file"] or now["playing"]:
+        sys.exit("Open a new, empty set first. This test does not touch saved sets.")
+    return now
 
-# tracks and devices
-do("add_track", kind="midi", name="T Synth")
-do("add_track", kind="audio", name="T Audio", after="T Synth")
-do("add_track", kind="return", name="T Return")
-assert do("add_device", track="T Synth", name="Drift")["devices"] == ["Drift"]
-assert do("add_device", track="T Synth", name="Auto Filter")["devices"] == ["Drift", "Auto Filter"]
-assert do("add_device", track="T Synth", name="Utility", position=2)["devices"] == ["Drift", "Utility", "Auto Filter"]
-assert "No Such Device" in refused("add_device", track="T Synth", name="No Such Device")
-assert do("delete_device", track="T Synth", device="Utility")["devices"] == ["Drift", "Auto Filter"]
 
-# knobs, in the words Live uses
-got = do("set_knobs", track="T Synth", device="Auto Filter", values={"Frequency": "1.2 kHz", "Resonance": "30 %"})
-assert got["Frequency"].startswith("1.2") and got["Resonance"].startswith("30"), got
-slope = next(k for k in do("knobs", track="T Synth", device="Auto Filter")["knobs"] if k["name"] == "Filter Slope")
-other = next(c for c in slope["choices"] if c != slope["shows"])
-assert do("set_knobs", track="T Synth", device="Auto Filter", values={"Filter Slope": other}) == {"Filter Slope": other}
-assert "only goes from" in refused("set_knobs", track="T Synth", device="Auto Filter", values={"Frequency": "90 kHz"})
-got = do("mixer", track="T Synth", volume_db=-6, pan=-25, sends_db={"T Return": -12}, rename="T Keys")
-assert (got["name"], got["mixer_device.volume@text"], got["mixer_device.panning@text"]) == ("T Keys", "-6.0 dB", "25L"), got
-assert any(s["shows"] == "-12.0 dB" for s in got["sends"]), got
-do("mixer", track="T Keys", volume_db=0, pan=0)
+def names():
+    return do("look", path="song", fields=["tracks[].name"])["tracks[].name"]
 
-# clips and notes
-notes = [{"pitch": "C3", "start": i, "length": 0.5, "velocity": 100} for i in range(8)]
-do("add_clip", track="T Keys", at=8, length=8, name="Verse", notes=notes)
-got = do("read_notes", track="T Keys", clip="Verse")["notes"]
-assert len(got) == 8 and got[3] == ["C3", 3.0, 0.5, 100.0], got
-assert do("write_notes", track="T Keys", clip="Verse", replace=[4, 8], notes=[{"pitch": "Eb3", "start": 4, "length": 4}]) == {"added": 1, "removed": 4}
-assert [n[0] for n in do("read_notes", track="T Keys", clip=1)["notes"]] == ["C3"] * 4 + ["D#3"]
-do("undo")
-assert len(do("read_notes", track="T Keys", clip="Verse")["notes"]) == 8, "one undo takes back the whole change"
-do("undo", steps=-1)
-assert len(do("read_notes", track="T Keys", clip="Verse")["notes"]) == 5, "and redo brings it back"
 
-# automation into the arrangement
-do("add_clip", track="T Keys", slot=1, length=8, name="Fade", notes=notes)
-do("automation", track="T Keys", slot=1, knob="volume", steps=[{"start": 0, "length": 4, "value": "-20 dB"}, {"start": 4, "length": 4, "value": "0 dB"}])
-do("clip_to_arrangement", track="T Keys", slot=1, at=16)
-clips = do("track", track="T Keys")
-assert [(c["name"], c["from"], c["to"]) for c in clips["clips"]] == [("Verse", 8.0, 16.0), ("Fade", 16.0, 24.0)], clips
-do("delete_clip", track="T Keys", clip="slot 1")
-assert "session clips" not in do("track", track="T Keys")
-
-# an audio clip from a file: half a second of 440 Hz per second, at -12 dB
 folder = tempfile.mkdtemp()
 tone = os.path.join(folder, "tone.wav")
-with wave.open(tone, "wb") as w:
+with wave.open(tone, "wb") as w:  # 440 Hz at -12 dB
     w.setparams((2, 2, 44100, 0, "NONE", ""))
     w.writeframes(b"".join(struct.pack("<hh", *[int(32767 * 10 ** (-12 / 20) * math.sin(math.tau * 440 * i / 44100))] * 2) for i in range(44100 * 8)))
-do("add_clip", track="T Audio", at=8, file=tone, name="Tone")
-assert "no file" in refused("add_clip", track="T Audio", at=30, file=tone + "x")
-measured = do("measure", file=tone)
-near(measured["true peak dB"], -12, 0.1)
 
-# listening
-heard = do("listen", tracks=["T Audio", "T Keys", "main"], **{"from": 8}, beats=8, folder=folder)["tracks"]
-near(heard["T Audio"]["true peak dB"], -12, 0.1)
-near(heard["T Audio"]["loudness LUFS"], measured["loudness LUFS"], 0.1)
-assert heard["Main"]["average level dB"] > heard["T Audio"]["average level dB"] - 0.1, heard
-near(do("measure", file=heard["T Audio"]["file"], against=tone)["compared"]["loudness dB"], 0, 0.1)
-do("mixer", track="T Audio", volume_db=-6)
-near(do("listen", tracks=["T Audio"], **{"from": 8}, beats=4)["tracks"]["T Audio"]["true peak dB"], -18, 0.15)
-do("mixer", track="T Audio", volume_db=0)
-fade = do("listen", tracks=["T Keys"], **{"from": 16}, beats=4)["tracks"]["T Keys"], do("listen", tracks=["T Keys"], **{"from": 20}, beats=4)["tracks"]["T Keys"]
-near(fade[1]["average level dB"] - fade[0]["average level dB"], 20, 1.5)
-assert do("listen", tracks=["T Audio"], **{"from": 0}, beats=4)["tracks"]["T Audio"] == {"seconds": 2.0, "silent": True}
-do("add_clip", track="T Audio", at=0, file=tone, name="Start")
-do("transport", at=12)
-before = do("overview")
-heard = do("listen", tracks=["T Audio"], **{"from": 0}, beats=2, folder=folder)["tracks"]["T Audio"]
-near(do("measure", file=heard["file"], to=0.5, against=tone)["compared"]["average level dB"], 0, 0.1)
-with wave.open(heard["file"]) as w:
-    size, width = w.getnchannels() * w.getsampwidth(), w.getsampwidth()
-    first = w.readframes(2000)
-begins = next(i for i in range(2000) if abs(int.from_bytes(first[i * size : i * size + width], "little", signed=True)) > 1 << (8 * width - 9))
-assert begins < 45, "the recording starts %d samples late" % begins
-after = do("overview")
-assert after == before, "listening leaves no traces"
+def sound():
+    start = empty_set()
+    tracks = len(start["tracks"])
 
-# transport, silently
-main = after["main"]["mixer_device.volume@text"]
-do("mixer", track="main", volume_db=-100)
-do("transport", tempo=128, at=16, looping=[8, 16])
-got = do("transport", action="play", at=9)
-assert got["loop"] and (got["loop_start"], got["loop_length"]) == (8.0, 8.0), got
-playing = do("overview")
-assert playing["playing"] and 9 <= playing["position"] < 16 and playing["tempo"] == 128, playing
-assert "playing" in refused("listen", tracks=["T Audio"], **{"from": 8}, beats=4)
-do("transport", action="stop", looping=[], tempo=start["tempo"])
-do("mixer", track="main", volume_db=float(main.split()[0]))
+    # tracks and devices
+    do("add_track", kind="midi", name="T Synth")
+    do("add_track", kind="audio", name="T Audio", after="T Synth")
+    do("add_track", kind="return", name="T Return")
+    assert do("add_device", track="T Synth", name="Drift")["devices"] == ["Drift"]
+    assert do("add_device", track="T Synth", name="Auto Filter")["devices"] == ["Drift", "Auto Filter"]
+    assert do("add_device", track="T Synth", name="Utility", position=2)["devices"] == ["Drift", "Utility", "Auto Filter"]
+    assert "No Such Device" in refused("add_device", track="T Synth", name="No Such Device")
+    assert do("delete_device", track="T Synth", device="Utility")["devices"] == ["Drift", "Auto Filter"]
 
-# the browser
-assert "Drift" in str(do("browse", place="instruments"))
-found = do("browse", place="sounds", search="bass")["items"]
-preset = next(i for i in found if not i.endswith("/"))
-assert do("load", track="T Keys", item=preset)["devices"], preset
+    # knobs, in the words Live uses
+    got = do("set_knobs", track="T Synth", device="Auto Filter", values={"Frequency": "1.2 kHz", "Resonance": "30 %"})
+    assert got["Frequency"].startswith("1.2") and got["Resonance"].startswith("30"), got
+    slope = next(k for k in do("knobs", track="T Synth", device="Auto Filter")["knobs"] if k["name"] == "Filter Slope")
+    other = next(c for c in slope["choices"] if c != slope["shows"])
+    assert do("set_knobs", track="T Synth", device="Auto Filter", values={"Filter Slope": other}) == {"Filter Slope": other}
+    assert "only goes from" in refused("set_knobs", track="T Synth", device="Auto Filter", values={"Frequency": "90 kHz"})
+    got = do("mixer", track="T Synth", volume_db=-6, pan=-25, sends_db={"T Return": -12}, rename="T Keys")
+    assert (got["name"], got["mixer_device.volume@text"], got["mixer_device.panning@text"]) == ("T Keys", "-6.0 dB", "25L"), got
+    assert any(s["shows"] == "-12.0 dB" for s in got["sends"]), got
+    do("mixer", track="T Keys", volume_db=0, pan=0)
 
-# everything else
-assert "tempo" in do("look", path="song")
-assert do("look", path="song", fields=["tracks[].name"])["tracks[].name"][-2:] == ["T Keys", "T Audio"]
-do("change", changes=[{"path": "song/tracks/%d" % tracks, "field": "name", "value": "T Changed"}])
-do("change", changes=[{"path": "song/tracks/%d" % tracks, "field": "name", "value": "T Keys"}])
-assert do("dialog")["open"] == 0
-assert "no dialog" in refused("dialog", press=0)
+    # clips and notes
+    notes = [{"pitch": "C3", "start": i, "length": 0.5, "velocity": 100} for i in range(8)]
+    do("add_clip", track="T Keys", at=8, length=8, name="Verse", notes=notes)
+    got = do("read_notes", track="T Keys", clip="Verse")["notes"]
+    assert len(got) == 8 and got[3] == ["C3", 3.0, 0.5, 100.0], got
+    assert do("write_notes", track="T Keys", clip="Verse", replace=[4, 8], notes=[{"pitch": "Eb3", "start": 4, "length": 4}]) == {"added": 1, "removed": 4}
+    assert [n[0] for n in do("read_notes", track="T Keys", clip=1)["notes"]] == ["C3"] * 4 + ["D#3"]
+    do("undo")
+    assert len(do("read_notes", track="T Keys", clip="Verse")["notes"]) == 8, "one undo takes back the whole change"
+    do("undo", steps=-1)
+    assert len(do("read_notes", track="T Keys", clip="Verse")["notes"]) == 5, "and redo brings it back"
 
-for t in ("T Keys", "T Audio", "T Return"):
-    do("delete_track", track=t)
-end = do("overview")
-assert [t["name"] for t in end["tracks"] + end["returns"]] == [t["name"] for t in start["tracks"] + start["returns"]]
+    # automation into the arrangement
+    do("add_clip", track="T Keys", slot=1, length=8, name="Fade", notes=notes)
+    do("automation", track="T Keys", slot=1, knob="volume", steps=[{"start": 0, "length": 4, "value": "-20 dB"}, {"start": 4, "length": 4, "value": "0 dB"}])
+    do("clip_to_arrangement", track="T Keys", slot=1, at=16)
+    clips = do("track", track="T Keys")
+    assert [(c["name"], c["from"], c["to"]) for c in clips["clips"]] == [("Verse", 8.0, 16.0), ("Fade", 16.0, 24.0)], clips
+    do("delete_clip", track="T Keys", clip="slot 1")
+    assert "session clips" not in do("track", track="T Keys")
+
+    # an audio clip from a file
+    do("add_clip", track="T Audio", at=8, file=tone, name="Tone")
+    assert "no file" in refused("add_clip", track="T Audio", at=30, file=tone + "x")
+    measured = do("measure", file=tone)
+    near(measured["true peak dB"], -12, 0.1)
+
+    # listening
+    heard = do("listen", tracks=["T Audio", "T Keys", "main"], **{"from": 8}, beats=8, folder=folder)["tracks"]
+    near(heard["T Audio"]["true peak dB"], -12, 0.1)
+    near(heard["T Audio"]["loudness LUFS"], measured["loudness LUFS"], 0.1)
+    assert heard["Main"]["average level dB"] > heard["T Audio"]["average level dB"] - 0.1, heard
+    near(do("measure", file=heard["T Audio"]["file"], against=tone)["compared"]["loudness dB"], 0, 0.1)
+    do("mixer", track="T Audio", volume_db=-6)
+    near(do("listen", tracks=["T Audio"], **{"from": 8}, beats=4)["tracks"]["T Audio"]["true peak dB"], -18, 0.15)
+    do("mixer", track="T Audio", volume_db=0)
+    fade = do("listen", tracks=["T Keys"], **{"from": 16}, beats=4)["tracks"]["T Keys"], do("listen", tracks=["T Keys"], **{"from": 20}, beats=4)["tracks"]["T Keys"]
+    near(fade[1]["average level dB"] - fade[0]["average level dB"], 20, 1.5)
+    assert do("listen", tracks=["T Audio"], **{"from": 0}, beats=4)["tracks"]["T Audio"] == {"seconds": 2.0, "silent": True}
+    do("add_clip", track="T Audio", at=0, file=tone, name="Start")
+    do("transport", at=12)
+    before = do("overview")
+    heard = do("listen", tracks=["T Audio"], **{"from": 0}, beats=2, folder=folder)["tracks"]["T Audio"]
+    near(do("measure", file=heard["file"], to=0.5, against=tone)["compared"]["average level dB"], 0, 0.1)
+    with wave.open(heard["file"]) as w:
+        size, width = w.getnchannels() * w.getsampwidth(), w.getsampwidth()
+        first = w.readframes(2000)
+    begins = next(i for i in range(2000) if abs(int.from_bytes(first[i * size : i * size + width], "little", signed=True)) > 1 << (8 * width - 9))
+    assert begins < 45, "the recording starts %d samples late" % begins
+    after = do("overview")
+    assert after == before, "listening leaves no traces"
+
+    # transport, silently
+    main = after["main"]["mixer_device.volume@text"]
+    do("mixer", track="main", volume_db=-100)
+    do("transport", tempo=128, at=16, looping=[8, 16])
+    got = do("transport", action="play", at=9)
+    assert got["loop"] and (got["loop_start"], got["loop_length"]) == (8.0, 8.0), got
+    playing = do("overview")
+    assert playing["playing"] and 9 <= playing["position"] < 16 and playing["tempo"] == 128, playing
+    assert "playing" in refused("listen", tracks=["T Audio"], **{"from": 8}, beats=4)
+    do("transport", action="stop", looping=[], tempo=start["tempo"])
+    do("mixer", track="main", volume_db=float(main.split()[0]))
+
+    # the browser
+    assert "Drift" in str(do("browse", place="instruments"))
+    found = do("browse", place="sounds", search="bass")["items"]
+    preset = next(i for i in found if not i.endswith("/"))
+    assert do("load", track="T Keys", item=preset)["devices"], preset
+
+    # everything else
+    assert "tempo" in do("look", path="song")
+    assert do("look", path="song", fields=["tracks[].name"])["tracks[].name"][-2:] == ["T Keys", "T Audio"]
+    do("change", changes=[{"path": "song/tracks/%d" % tracks, "field": "name", "value": "T Changed"}])
+    do("change", changes=[{"path": "song/tracks/%d" % tracks, "field": "name", "value": "T Keys"}])
+    assert do("dialog")["open"] == 0
+    assert "no dialog" in refused("dialog", press=0)
+
+    for t in ("T Keys", "T Audio", "T Return"):
+        do("delete_track", track=t)
+    end = do("overview")
+    assert [t["name"] for t in end["tracks"] + end["returns"]] == [t["name"] for t in start["tracks"] + start["returns"]]
+
+
+def editing():
+    empty_set()
+    do("add_track", kind="midi", name="E Synth")
+    do("add_track", kind="audio", name="E Audio", after="E Synth")
+    do("add_device", track="E Synth", name="Drift")
+
+    # clips
+    notes = [{"pitch": "C3", "start": i, "length": 0.5, "velocity": 80} for i in range(8)]
+    do("add_clip", track="E Synth", at=8, length=8, name="Verse", notes=notes)
+    got = do("edit_clip", track="E Synth", clip="Verse", name="Chorus", color="#0000ff", loop=[8, 12], looping=True, signature="3/4", key="F#", scale="Minor")
+    assert (got["name"], got["loop"], got["signature"], got["scale"]) == ("Chorus", [8.0, 12.0], "3/4", "F# Minor"), got
+    do("edit_clip", track="E Synth", clip="Chorus", loop=[0, 8])
+    clips = lambda t="E Synth": [c[1:] for c in do("arrange_clip", track=t, clip=1, copy_to=[])["clips"]]
+    do("arrange_clip", track="E Synth", clip=1, split_at=[10, 12])
+    assert clips() == [[8.0, 10.0], [10.0, 12.0], [12.0, 16.0]], clips()
+    do("arrange_clip", track="E Synth", clip=2, copy_to=[20, 30])
+    do("arrange_clip", track="E Synth", clip=3, cut_out=[13, 14])
+    do("arrange_clip", track="E Synth", clip=1, keep=[8.5, 9.5])
+    do("arrange_clip", track="E Synth", clip=2, move_to=11)
+    assert clips() == [[8.5, 9.5], [11.0, 13.0], [14.0, 16.0], [20.0, 22.0], [30.0, 32.0]], clips()
+    assert "nothing to cut" in refused("arrange_clip", track="E Synth", clip=1, split_at=[50])
+    do("add_clip", track="E Synth", slot=1, length=4, name="Loop", notes=notes[:4])
+    do("arrange_clip", track="E Synth", clip="slot 1", copy_to_slot=3)
+    assert do("edit_clip", track="E Synth", clip="slot 3", launch_mode="gate", launch_quantization="1/8", legato=True)["launch"] == {"mode": "gate", "quantization": "1/8", "legato": True}
+
+    # notes
+    assert do("edit_notes", track="E Synth", clip="slot 1", transpose=12, velocity_times=0.5, shift=0.1, **{"from": 2})["first ones now"] == [["C4", 2.1, 0.5, 40.0], ["C4", 3.1, 0.5, 40.0]]
+    do("edit_notes", track="E Synth", clip="slot 1", snap=0.5, length=0.25)
+    assert do("edit_notes", track="E Synth", clip="slot 1", pitches=["C4"], delete=True) == {"deleted": 2}
+    got = do("read_notes", track="E Synth", clip="slot 1")["notes"]
+    assert got == [["C3", 0.0, 0.25, 80.0], ["C3", 1.0, 0.25, 80.0]], got
+
+    # audio clips and samples
+    do("add_clip", track="E Audio", at=0, file=tone, name="Tone")
+    got = do("edit_clip", track="E Audio", clip="Tone", gain_db=-4.5, transpose=-2, detune=10, warping=True, warp_mode="complex pro")["audio"]
+    assert (got["gain"], got["transpose"], got["warping"], got["warp mode"]) == ("-4.50 dB", -2, True, "complex pro"), got
+    do("add_track", kind="midi", name="E Rack")
+    do("add_device", track="E Rack", name="Instrument Rack")
+    got = do("edit_device", track="E Rack", device=1, add_chain="Low", macros=4, store_variation=True, rename="My Rack")
+    assert (got["device"], got["chains"], got["macros"], got["variations"]) == ("My Rack", ["Low"], 4, 1), got
+    got = do("edit_chain", track="E Rack", device="My Rack", chain="Low", volume_db=-6, pan=25, add_device="Simpler", mute=True)
+    assert (got["volume"], got["pan"], got["devices"], got["muted"]) == ("-6.0 dB", "25R", ["Simpler"], True), got
+    got = do("edit_sample", track="E Rack", device="My Rack > Low > Simpler", file=tone)
+    near(got["seconds"], 8, 0.001)
+    got = do("edit_sample", track="E Rack", device="My Rack > Low > 1", part=[1, 5], mode="slicing", slice_by="regions", regions=4)
+    assert got["part"] == [1.0, 5.0] and len(got["slices"]["at"]) == 4, got
+
+    # devices and tracks
+    do("add_device", track="E Audio", name="Compressor")
+    do("add_device", track="E Audio", name="Utility")
+    assert do("edit_device", track="E Audio", device="Utility", position=1)["devices"] == ["Utility", "Compressor"]
+    got = do("edit_device", track="E Audio", device="Compressor", sidechain="E Synth", sidechain_tap="Pre FX", on=False)
+    assert (got["sidechain"], got["sidechain tap"], got["off"]) == ("E Synth", "Pre FX", True), got
+    got = do("edit_track", track="E Audio", color="#ff0000", monitor="off", input="E Synth", output="Sends Only")
+    assert (got["monitor"], got["input"][0], got["output"][0]) == ("off", "E Synth", "Sends Only"), got
+    assert "is not one of" in refused("edit_track", track="E Audio", input="Nothing")
+    do("edit_track", track="E Synth", duplicate=True)
+    assert names().count("E Synth") == 2
+    do("undo")
+
+    # sections, settings, scenes
+    do("sections", add=[{"name": "Drop", "beat": 16}, {"name": "Intro", "beat": 0}])
+    got = do("sections", rename={"Drop": "Break"}, add=[{"name": "End", "beat": 32}])["sections"]
+    assert [(c["name"], c["beat"]) for c in got] == [("Intro", 0.0), ("Break", 16.0), ("End", 32.0)], got
+    assert [c["name"] for c in do("sections", delete=["Break"], go_to="End")["sections"]] == ["Intro", "End"]
+    near(do("overview")["position"], 32, 0.01)
+    old = do("song")
+    got = do("song", swing=0.25, launch_quantization="1/4", record_quantization="1/16", key="D", scale="Dorian", for_all_clips=True)
+    assert (got["swing"], got["launch quantization"], got["record quantization"]) == (0.25, "1/4", "1/16"), got
+    assert do("edit_clip", track="E Synth", clip="slot 1")["scale"] == "D Dorian"
+    do("song", swing=old["swing"], launch_quantization=old["launch quantization"], record_quantization=old["record quantization"])
+    got = do("scenes", action="add", name="Party", tempo=126)["scenes"][-1]
+    assert (got["name"], got["tempo"]) == ("Party", 126.0), got
+    assert do("scenes", action="delete", scene="Party")["scenes"][0]["clips"] == {"E Synth": "Loop"}
+
+    # automation in the arrangement, on every kind of track
+    line = [{"at": 4, "value": "-20 dB"}, {"at": 8, "value": "0 dB"}, {"at": 8, "value": "-10 dB"}, {"at": 12, "value": "-10 dB"}]
+    for t in ("E Synth", "E Audio", "main"):
+        before = do("arrange_clip", track=t, clip=1, copy_to=[]) if t != "main" else None
+        assert do("automation", track=t, knob="volume", points=line)["checked"] == "reads back as written", t
+        got = dict(map(tuple, do("read_automation", track=t, knob="volume", every=2, to=15, **{"from": 1})["values"]))
+        assert (got[1.0], got[3.0], got[9.0], got[11.0], got[13.0]) == ("0.0 dB", "0.0 dB", "-10.0 dB", "-10.0 dB", "0.0 dB"), (t, got)
+        assert before is None or before == do("arrange_clip", track=t, clip=1, copy_to=[]), "the clips stay as they were"
+    do("add_device", track="E Synth", name="Auto Filter")
+    assert do("automation", track="E Synth", device="Auto Filter", knob="Frequency", points=[{"at": 0, "value": "200 Hz"}, {"at": 16, "value": "10 kHz"}])["checked"] == "reads back as written"
+    near(float(do("read_automation", track="E Synth", knob="volume", every=1, to=11, **{"from": 10})["values"][0][1].split()[0]), -10, 0.1)
+    assert do("read_automation", track="E Synth", knob="pan", to=4, **{"from": 0})["automated"] is False
+
+    # playing and recording, silently
+    do("add_track", kind="midi", name="E Quiet")
+    do("add_clip", track="E Quiet", slot=2, length=4, name="Nothing")
+    assert do("launch", track="E Quiet", slot=2)["is_playing"]
+    do("launch", stop=True)
+    do("transport", action="stop")
+    do("song", back_to_arrangement=True)
+    got = do("record", action="start", at=100, tracks=["E Quiet"])
+    assert got["record_mode"] and got["is_playing"], got
+    got = do("record", action="stop")
+    assert not got["record_mode"] and not got["is_playing"], got
+    assert do("track", track="E Quiet")["clips"][0]["from"] == 100.0
+    assert do("show", view="session", track="E Synth")["view"] == "Session"
+    assert do("show", view="arrangement", track="E Synth", clip=1)["track"] == "E Synth"
+    assert "tempo" in do("look", path="song", manual=True)["tempo"][1].lower()
+
+
+def window():
+    empty_set()
+    assert any("Export Audio" in c for c in do("menu")["commands"])
+    before = do("look", path="song", fields=["metronome"])["metronome"]
+    do("press", steps=[{"name": "Metronome", "on": not before}])
+    assert do("look", path="song", fields=["metronome"])["metronome"] is not before
+    do("press", steps=[{"name": "Metronome", "on": before}])
+    assert "Metronome" in str(run("screen", search="Metronome"))
+
+    # behind an open dialog nothing may change: Live can crash when a track disappears that its export window shows
+    do("menu", command="Export Audio/Video...")
+    do("press", steps=[{"name": "Normalize", "on": True}, {"name": "Normalize", "on": False}])
+    for tool, args in (("undo", {}), ("add_track", {"kind": "midi", "name": "W No"}), ("transport", {"tempo": 99}), ("menu", {"command": "Edit > Undo"}), ("save", {})):
+        assert "dialog is open" in refused(tool, **args), tool
+    assert do("overview")["tempo"] == 120
+    do("press", steps=[{"name": "Cancel"}])
+
+    # moving and grouping
+    for t in ("W One", "W Two", "W Three"):
+        do("add_track", kind="midi", name=t)
+        do("add_device", track=t, name="Drift")
+    do("add_device", track="W Two", name="Compressor")
+    do("edit_device", track="W Two", device="Compressor", sidechain="W One")
+    do("arrange_tracks", tracks=["W One"], before=1)
+    assert names()[0] == "W One" and do("edit_device", track="W Two", device="Compressor")["sidechain"] == "W One"
+    got = do("arrange_tracks", tracks=["W Three", "W One"], new_group="W Group")["tracks now"]
+    assert [t[1:] for t in got[:3]] == [["W Group"], ["W Three", "in W Group"], ["W One", "in W Group"]], got
+
+    # time
+    do("add_clip", track="W One", at=0, length=16, name="Long")
+    span = lambda: [c[1:] for c in do("arrange_clip", track="W One", clip=1, copy_to=[])["clips"]]
+    do("edit_time", action="insert", beats=8, **{"from": 4})
+    assert span() == [[0.0, 4.0], [12.0, 24.0]], span()
+    do("edit_time", action="delete", beats=8, **{"from": 4})
+    assert span() == [[0.0, 4.0], [4.0, 16.0]], span()
+    do("edit_time", action="duplicate", beats=4, **{"from": 0})
+    assert span() == [[0.0, 4.0], [4.0, 8.0], [8.0, 20.0]], span()
+
+    # freezing, exporting, saving, opening
+    do("menu", command="Freeze Track", track="W Two")
+    assert do("edit_track", track="W Two").get("frozen")
+    do("add_track", kind="audio", name="W Tone")
+    do("add_clip", track="W Tone", at=0, file=tone)
+    file = os.path.join(folder, "out.wav")
+    got = do("export", file=file, beats=8, mp3=True, **{"from": 0})["exported"]
+    assert len(got) == 2 and os.path.getsize(os.path.join(folder, "out.mp3")) > 1000, got
+    near(do("measure", file=file)["true peak dB"], -12, 0.2)
+    near(do("measure", file=file)["seconds"], 4, 0.01)
+    assert "already there" in refused("export", file=file)
+    got = do("export", file=os.path.join(folder, "stem.wav"), beats=4, what="W Tone", bits=16, **{"from": 0})["exported"]
+    near(got[0]["sound"]["true peak dB"], -12, 0.2)
+    assert "has no" in refused("export", file=os.path.join(folder, "none.wav"), beats=4, what="Nobody", **{"from": 0})
+    do("export", file=os.path.join(folder, "each.wav"), beats=4, what="all tracks", sample_rate=48000, as_loop=True, **{"from": 0})
+    assert os.path.exists(os.path.join(folder, "each W Tone.wav"))
+    assert "each W Tone.wav" in refused("export", file=os.path.join(folder, "each.wav"), beats=4, what="all tracks", **{"from": 0})
+    copy = do("save", copy=os.path.join(folder, "copy.als"))["saved"]
+    assert do("overview")["file"] == ""
+    first = do("save", as_file=os.path.join(folder, "first.als"))["saved"]
+    assert do("overview")["file"] == first
+    do("mixer", track="W Tone", rename="W Changed")
+    assert "not saved" in refused("open_set")
+    assert do("save") == {"saved": first}
+    assert "note" in do("save")
+    assert do("open_set", file=copy)["opened"]["file_path"] == copy
+    assert "W Tone" in names()
+    assert do("open_set")["opened"]["file_path"] == ""
+
+
+for part in PARTS:
+    began = time.time()
+    {"sound": sound, "editing": editing, "window": window}[part]()
+    print("%s: fine (%d s)" % (part, time.time() - began))
 listed = {line.split()[0] for line in subprocess.run([PROGRAM, "tools"], capture_output=True, text=True, encoding="utf-8").stdout.splitlines()}
-assert used == listed, "not tried: %s" % (listed - used)
-print("all %d tools work" % len(used))
+with open(__file__, encoding="utf-8") as f:
+    source = f.read()
+untried = [t for t in sorted(listed) if '"%s"' % t not in source]
+assert not untried, "not tried here: %s" % untried
+print("%d tools, all of them have a test" % len(listed))

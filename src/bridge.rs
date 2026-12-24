@@ -5,10 +5,10 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The script itself travels inside the program, so `liveset-mcp install` needs no download.
 pub const SCRIPT: &str = include_str!("../bridge/__init__.py");
@@ -18,7 +18,7 @@ Tempo & MIDI (Link, Tempo & MIDI in older versions) choose LivesetMCP as a Contr
 is not in that list, run `liveset-mcp install` and restart Live.";
 
 /// Operations of the script that change nothing.
-const READS: [&str; 6] = ["hello", "get", "list", "dir", "notes", "text"];
+const READS: [&str; 9] = ["hello", "get", "list", "dir", "manual", "notes", "text", "curve", "job"];
 
 fn changes(op: &Value) -> bool {
     !op["op"].as_str().is_some_and(|o| READS.contains(&o))
@@ -36,10 +36,37 @@ pub fn session_file() -> Result<PathBuf> {
     Ok(base.join("liveset-mcp").join("session.json"))
 }
 
+/// The process number of the Live whose script answers.
+#[cfg(windows)]
+pub fn process() -> Option<u32> {
+    let text = std::fs::read_to_string(session_file().ok()?).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?["pid"].as_u64()?.try_into().ok()
+}
+
+/// Live switches its window off while a dialog is open, so that nobody changes the set behind it. A script still could,
+/// and Live crashes when, for example, a track disappears that the export window shows.
+#[cfg(windows)]
+fn dialog_open(process: Option<u32>) -> bool {
+    process.is_some_and(crate::screen::dialog_open)
+}
+#[cfg(not(windows))]
+fn dialog_open(_: Option<u32>) -> bool {
+    false
+}
+
+/// The message box Live is showing, if there is one and this system can look.
+fn notice() -> Option<String> {
+    #[cfg(windows)]
+    return crate::screen::Screen::open(process()).ok()?.notice();
+    #[cfg(not(windows))]
+    None
+}
+
 pub struct Live {
     out: TcpStream,
     back: BufReader<TcpStream>,
     read_only: bool,
+    process: Option<u32>,
 }
 
 impl Live {
@@ -56,24 +83,43 @@ impl Live {
         out.set_nodelay(true)?;
         out.write_all(format!("{secret}\n").as_bytes())?;
         let back = BufReader::new(out.try_clone()?);
-        Ok(Self { out, back, read_only })
+        let process = s["pid"].as_u64().and_then(|p| p.try_into().ok());
+        Ok(Self {
+            out,
+            back,
+            read_only,
+            process,
+        })
     }
 
     /// Live stops answering while a notice is open or a set loads. A question is answered at once or not
     /// at all; a change (loading a big instrument, say) may take a while.
     fn ask(&mut self, request: Value, patience: u64) -> Result<Value> {
-        self.out.set_read_timeout(Some(Duration::from_secs(patience)))?;
+        // In short turns, to notice when Live shows a message and waits for somebody to answer it.
+        // On Windows the limit belongs to the handle, so it has to be set on the one that reads.
+        self.back.get_ref().set_read_timeout(Some(Duration::from_secs(2)))?;
+        let start = Instant::now();
         self.out
             .write_all(format!("{request}\n").as_bytes())
             .context("Live closed the connection")?;
-        let mut line = String::new();
-        let n = self.back.read_line(&mut line).map_err(|_| {
-            anyhow!("Live did not answer within {patience} seconds. It is probably showing a notice that someone has to click away, or loading a set.")
-        })?;
-        if n == 0 {
-            bail!("Live closed the connection. If Live was just restarted, try again.");
+        let mut line = vec![];
+        loop {
+            match self.back.read_until(b'\n', &mut line) {
+                Ok(_) if line.ends_with(b"\n") => break,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if let Some(says) = notice() {
+                        bail!("Live is showing a message and waits for an answer: {says}. Answer it with `press`, then try again.");
+                    }
+                    if start.elapsed().as_secs() >= patience {
+                        bail!(
+                            "Live did not answer within {patience} seconds. It is probably showing a message that someone has to click away, or loading a set."
+                        );
+                    }
+                }
+                _ => bail!("Live closed the connection. If Live was just restarted, try again."),
+            }
         }
-        let mut answer: Value = serde_json::from_str(&line).context("Live sent something unreadable")?;
+        let mut answer: Value = serde_json::from_slice(&line).context("Live sent something unreadable")?;
         match answer.get("error").and_then(Value::as_str) {
             Some(e) => bail!("{e}"),
             None => Ok(answer["result"].take()),
@@ -84,7 +130,19 @@ impl Live {
         if self.read_only && changes(op) {
             bail!("liveset-mcp was started with --read-only, so it does not change anything in Live");
         }
+        // Answering a dialog is the one change that needs it to be open.
+        if changes(op) && op["path"] != "app" && dialog_open(self.process) {
+            let what = notice().map(|n| format!(": {n}")).unwrap_or_default();
+            bail!(
+                "a dialog is open in Live{what}. Finish or cancel it first (`screen` shows it, `press` uses it); changes behind it can crash Live"
+            );
+        }
         Ok(())
+    }
+
+    /// For work that goes around the script inside Live.
+    pub fn may_change(&self) -> Result<()> {
+        self.allowed(&Value::Null)
     }
 
     pub fn op(&mut self, op: Value) -> Result<Value> {
@@ -129,4 +187,26 @@ pub fn set(path: impl AsRef<str>, field: &str, value: impl Into<Value>) -> Value
 
 pub fn call(path: impl AsRef<str>, method: &str, args: Value) -> Value {
     json!({"op": "call", "path": path.as_ref(), "method": method, "args": args})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_live_does_not_block_forever() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let out = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let _silent = server.accept().unwrap();
+        let back = BufReader::new(out.try_clone().unwrap());
+        let mut live = Live {
+            out,
+            back,
+            read_only: false,
+            process: None,
+        };
+        let start = Instant::now();
+        assert!(live.ask(json!({"op": "hello"}), 1).is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 }

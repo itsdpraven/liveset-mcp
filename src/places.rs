@@ -140,6 +140,9 @@ pub fn knob(live: &mut Live, track: &Track, device_: Option<&Which>, name: &str)
     Ok(match name.to_lowercase().as_str() {
         "volume" => format!("{mixer}/volume"),
         "pan" | "panning" => format!("{mixer}/panning"),
+        "mute" => format!("{mixer}/track_activator"),
+        "tempo" if track.path == "song/master_track" => format!("{mixer}/song_tempo"),
+        "crossfader" if track.path == "song/master_track" => format!("{mixer}/crossfader"),
         _ => {
             let returns = names(&live.list("song/return_tracks", &["name"])?);
             format!("{mixer}/sends/{}", Which::Name(name.into()).find("send", &returns)?)

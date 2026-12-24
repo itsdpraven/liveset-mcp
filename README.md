@@ -4,12 +4,13 @@ Lets an AI assistant work inside the Ableton Live set you have open: read it, ch
 
 It is one small program written in Rust that speaks [MCP](https://modelcontextprotocol.io), so it works with Claude Code, Claude Desktop, Cursor and other MCP clients. No account, no telemetry, no network access.
 
-> Tested with Live 12.4 on Windows 11. The macOS paths are written but nobody has tried them yet, and eight of the 46 tools [need Windows](#lives-own-window-windows-only) so far. Reports are welcome.
+> Tested with Live 12.4 on Windows 11. The macOS paths are written but nobody has tried them yet, and eight of the 49 tools [need Windows](#lives-own-window-windows-only) so far. Reports are welcome.
 > This is an independent project, not made or endorsed by Ableton.
 
 ## What is different here
 
 - **It can hear.** `listen` records any tracks, groups or the finished mix inside Live while a part of the song plays silently, and measures loudness (LUFS), true peak, tone in seven bands and stereo width. The assistant can check its own work instead of guessing. It can keep the recordings as WAV files, one per track.
+- **It can start from a voice note.** `analyze` finds the phrases in a recording, the notes somebody sings or speaks, key, tempo and words. `add_clip` cuts out the one good line, also from phone and messenger formats that Live refuses, and `convert` makes notes, slices, stems or a groove of it.
 - **Knobs in the units you see.** "-6 dB", "1.2 kHz", "30 %", "Lowpass". The program asks Live what each knob would show and finds the right position, so no curves are guessed.
 - **Names, not index numbers.** `"track": "Bass"`, `"clip": "Chorus"`, `"device": "Drum Rack > Kick > Simpler"`. A wrong name gets a list of the right ones.
 - **Automation in the arrangement.** Live's interface for scripts has no way to write it there. `automation` does it anyway, for any knob, volume, pan, send or the tempo, then reads the curve back and compares. Your clips stay as they are.
@@ -69,7 +70,8 @@ Now ask for something: *"What is in my set?"*, *"Is the bass louder than the kic
 | `overview` | Tempo, sections, all tracks with volume, devices and clips |
 | `track` | One track: devices, what is inside racks, clips with positions |
 | `listen` | Record tracks silently and measure them |
-| `measure` | Measure a WAV file, or compare two |
+| `measure` | Measure a sound file, or compare two |
+| `analyze` | What is in a recording: phrases, the notes somebody sings or speaks, key, tuning, tempo, and the words if you like |
 | `show` | Show you something in Live's window |
 
 ### Tracks and devices
@@ -83,6 +85,14 @@ Now ask for something: *"What is in my set?"*, *"Is the bass louder than the kic
 | `edit_sample` | The sample in a Simpler: part, slices, warping, gain, reverse |
 | `knobs`, `set_knobs` | Read and turn the knobs of a device |
 | `browse`, `load` | Find and load presets, samples and plug-ins |
+
+### From a recording to a song
+
+| Tool | What it does |
+|---|---|
+| `add_clip` with `part` | Cut one line out of a long recording. iPhone voice memos (m4a), WhatsApp messages (opus) and videos work too, although Live itself refuses some of them |
+| `convert` | Turn an audio clip into notes (drums, melody, chords), slices on a Drum Rack, a Simpler, a pad, or on Windows its stems or its groove |
+| `drum_rack` | A kit from your own sound files: each on its pad, tuned, shortened, balanced |
 
 ### Clips and notes
 
@@ -127,11 +137,22 @@ liveset-mcp call automation '{"track": "Pad", "device": "Auto Filter", "knob": "
 
 Times are in beats from the start of the song: bar 1 is beat 0, and in 4/4 bar 33 is beat 128.
 
+### Words
+
+`analyze` can also tell what is said and when, if you give it a speech program. None is built in. [extras/words.py](extras/words.py) is a small ready one that uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) on your own computer:
+
+```sh
+pip install faster-whisper
+liveset-mcp words python C:/path/to/words.py          # small.en, medium ... at the end for a better model
+```
+
+Any other program works as well: it gets the path of a WAV file (one channel, 16 kHz, 16 bit) as its last argument and prints `[["word", start, end], ...]` in seconds. Only you can choose it, on the command line; an assistant cannot.
+
 ## Safety
 
 - The script in Live listens on this computer only (127.0.0.1), on a random port. A program has to know a key that is made fresh each time Live starts and is stored in your own user folder. Without it the connection is closed.
 - It cannot run code that is sent to it. It can read and set fields and call methods of Live's own objects, and nothing whose name starts with an underscore.
-- Nothing is sent anywhere. Neither part opens a connection to the internet.
+- Nothing is sent anywhere. Neither part opens a connection to the internet. (A speech program that you choose for `analyze` is your own business; the one in `extras` downloads its model once.)
 - `liveset-mcp --read-only` refuses everything that would change the set. `listen` needs to add temporary tracks, so it is refused as well.
 - `listen` puts the set back the way it was and only ever deletes tracks it named itself. Live still counts this as changes, so it will ask about saving.
 - Nothing in the set is changed while a dialog is open in Live. A person cannot do that either, and Live can crash from it.
@@ -141,8 +162,9 @@ Times are in beats from the start of the song: bar 1 is beat 0, and in 4/4 bar 3
 
 ## What it cannot do
 
-- **Use Live's window on a Mac.** The eight tools under [Live's own window](#lives-own-window-windows-only) say so there; everything else does not need it. Save with Cmd+S yourself.
+- **Use Live's window on a Mac.** The eight tools under [Live's own window](#lives-own-window-windows-only), and stems and grooves in `convert`, say so there; everything else does not need it. Save with Cmd+S yourself.
 - See inside a plug-in's own window. It can turn the knobs that the plug-in shows to Live.
+- Draw fades on clips. `add_clip` with `part` softens the ends of what it cuts, and volume can be automated.
 - Map MIDI controllers and keys.
 - Write automation on the main track, on returns and on groups at once: Live has to play that part, silently. Normal tracks take a moment.
 - Line up recordings of the main output or of return tracks to the sample with `listen`. They start later by Live's latency, for example when a track has a negative delay or a plug-in looks ahead. Normal tracks are recorded exactly in place, and `export` does not have this problem.
@@ -154,7 +176,7 @@ Times are in beats from the start of the song: bar 1 is beat 0, and in 4/4 bar 3
 assistant  <-- MCP over stdin/stdout -->  liveset-mcp (Rust)  <-- JSON lines, 127.0.0.1 -->  bridge/__init__.py inside Live
 ```
 
-Live only loads control surface scripts written in Python. That part is about 700 lines: it finds objects by path, reads, sets and calls them, and does what has to happen on Live's own clock, like recording automation. Everything else is in Rust: finding things by name, turning "-6 dB" into a knob position, recording, measuring.
+Live only loads control surface scripts written in Python. That part is about 800 lines: it finds objects by path, reads, sets and calls them, and does what has to happen on Live's own clock, like recording automation. Everything else is in Rust: finding things by name, turning "-6 dB" into a knob position, recording, measuring.
 
 For Live's window the program uses Windows' accessibility service, the one screen readers use, and sends menu commands to Live directly.
 
@@ -168,8 +190,8 @@ python -I tests/test_bridge.py    # the script, with stand-ins for Live's module
 python -I tests/with_live.py target/release/liveset-mcp   # every tool in a real Live, in a new empty set
 ```
 
-The last one takes about two and a half minutes. Add `sound`, `editing` or `window` to run one part; each needs a new, empty set.
+The last one takes about three minutes. Add `sound`, `editing`, `making` or `window` to run one part; each needs a new, empty set.
 
 After changing `bridge/__init__.py`, run `liveset-mcp install` and restart Live.
 
-[MIT license](LICENSE)
+[MIT license](LICENSE). The ready-made programs contain [Symphonia](https://github.com/pdeljanov/Symphonia) for reading sound files, unchanged, under the [MPL 2.0](https://www.mozilla.org/MPL/2.0/).

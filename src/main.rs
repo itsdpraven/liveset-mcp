@@ -1,3 +1,4 @@
+mod audio;
 mod bridge;
 mod ears;
 mod install;
@@ -7,7 +8,9 @@ mod pitch;
 mod places;
 #[cfg(windows)]
 mod screen;
+mod study;
 mod tools;
+mod words;
 
 use anyhow::{Context, Result, bail};
 use rmcp::model::CallToolRequestParams;
@@ -18,6 +21,7 @@ const HELP: &str = "liveset-mcp: lets an AI assistant work inside Ableton Live
 
   liveset-mcp [--read-only]          run as an MCP server (this is what your assistant starts)
   liveset-mcp install [USER LIBRARY] put the script into Live's User Library
+  liveset-mcp words PROGRAM [ARG]..  choose a speech program, so that `analyze` can tell what is said
   liveset-mcp tools                  list the tools
   liveset-mcp call TOOL ['{JSON}']   use one tool from the command line
   liveset-mcp --version";
@@ -38,6 +42,7 @@ async fn main() -> Result<()> {
         }
         ["install"] => install::install(None),
         ["install", library] => install::install(Some(library.into())),
+        ["words", ref program @ ..] if !program.is_empty() => words::choose(program),
         ["tools"] => command(server, None, None).await,
         ["call", tool] => command(server, Some(tool), None).await,
         ["call", tool, json] => command(server, Some(tool), Some(json)).await,

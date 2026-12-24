@@ -162,8 +162,8 @@ struct EditClip {
     /// Session: global, none, "8 bars" ... "1 bar", 1/2, 1/4, 1/8, 1/16, 1/32, with T for triplets.
     launch_quantization: Option<String>,
     legato: Option<bool>,
-    /// Name of a groove in the set's groove pool; "" for none.
-    groove: Option<String>,
+    /// Name or number of a groove in the set's groove pool; "" for none (on Windows).
+    groove: Option<Which>,
     quantize: Option<Quantize>,
     /// Make the loop twice as long and repeat what is in it.
     double_loop: Option<bool>,
@@ -187,7 +187,7 @@ struct ArrangeClip {
     move_to: Option<f64>,
     /// Put copies at these beats.
     copy_to: Option<Vec<f64>>,
-    /// Put a copy of a session clip into this slot, counted from 1.
+    /// Put a copy into this slot, counted from 1. From the arrangement it comes without its automation.
     copy_to_slot: Option<usize>,
     /// With move_to, copy_to or copy_to_slot: onto this track.
     to_track: Option<Which>,
@@ -649,7 +649,7 @@ fn chain_path(live: &mut Live, t: &Track, rack: &Which, chain: &Which) -> Result
     Ok(format!("{path}/chains/{}", chain.find("chain", &names)?))
 }
 
-fn db(live: &mut Live, path: &str, v: f64) -> Result<Value> {
+pub(super) fn db(live: &mut Live, path: &str, v: f64) -> Result<Value> {
     let v = if v <= -70.0 {
         live.fields(path, &["min"])?["min"].as_f64().unwrap_or(0.0)
     } else {
@@ -720,18 +720,22 @@ impl Server {
             if let Some(q) = &p.launch_quantization {
                 ops.push(set(&path, "launch_quantization", choice("launch_quantization", q, &LAUNCH)?));
             }
-            if let Some(g) = &p.groove {
-                let value = if g.is_empty() {
-                    Value::Null
-                } else {
-                    let pool: Vec<String> = live
-                        .list("song/groove_pool/grooves", &["name"])?
-                        .iter()
-                        .map(|g| text(&g["name"]))
-                        .collect();
-                    json!({"path": format!("song/groove_pool/grooves/{}", Which::Name(g.clone()).find("groove", &pool)?)})
-                };
-                ops.push(set(&path, "groove", value));
+            let no_groove = matches!(&p.groove, Some(Which::Name(n)) if n.is_empty());
+            if let Some(g) = p.groove.as_ref().filter(|_| !no_groove) {
+                let pool: Vec<String> = live
+                    .list("song/groove_pool/grooves", &["name"])?
+                    .iter()
+                    .map(|g| text(&g["name"]))
+                    .collect();
+                ops.push(set(
+                    &path,
+                    "groove",
+                    json!({"path": format!("song/groove_pool/grooves/{}", g.find("groove", &pool)?)}),
+                ));
+            }
+            if no_groove && live.get(&format!("{path}/has_groove"))? == true {
+                // Scripts can only give a clip another groove, not take it away.
+                super::window::clip_menu(live, &t.path, &path, "Clip Groove", "None")?;
             }
             if let Some(q) = &p.quantize {
                 let grid = choice("grid", &q.grid, &GRID)?;
@@ -759,8 +763,11 @@ impl Server {
             let to = p.to_track.as_ref().map(|t| track(live, t)).transpose()?;
             let target = to.as_ref().unwrap_or(&t).clone();
             if let Some(n) = p.copy_to_slot {
-                let from = slot(&p.clip)?.context("only a session clip can be copied to a slot")?;
-                live.op(call(format!("{}/clip_slots/{from}", t.path), "duplicate_clip_to", json!([{"path": format!("{}/clip_slots/{}", target.path, position(n)?)}])))?;
+                let to = format!("{}/clip_slots/{}", target.path, position(n)?);
+                live.op(match slot(&p.clip)? {
+                    Some(from) => call(format!("{}/clip_slots/{from}", t.path), "duplicate_clip_to", json!([{"path": to}])),
+                    None => json!({"op": "to_slot", "path": path, "to": to}),
+                })?;
                 return Ok(json!({"copied to": {"track": target.name, "slot": n}}));
             }
             if slot(&p.clip)?.is_some() {
@@ -1026,9 +1033,7 @@ impl Server {
                 bail!("that is not a Simpler");
             }
             if let Some(f) = &p.file {
-                if !f.is_file() {
-                    bail!("there is no file {}", f.display());
-                }
+                let f = crate::audio::for_live(live, f, None)?;
                 live.op(call(&path, "replace_sample", json!([f])))?;
             }
             let sample = format!("{path}/sample");

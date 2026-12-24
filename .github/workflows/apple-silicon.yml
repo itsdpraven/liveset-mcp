@@ -1,0 +1,19 @@
+name: apple silicon
+
+# On its own, because GitHub does not always have such a machine free. Red here can simply mean that.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --locked
+      - run: python3 -I tests/test_bridge.py

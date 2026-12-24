@@ -24,7 +24,7 @@ import time
 import Live
 from _Framework.ControlSurface import ControlSurface
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_LINE = 32 * 1024 * 1024
 MAX_CLIENTS = 4
 TICK_BUDGET = 0.060  # seconds of Live's main thread one tick may use for follow-up requests
@@ -45,6 +45,10 @@ def create_instance(c_instance):
 
 
 # Live's own little objects that a call may need as an argument: {"new": "Clip.WarpMarker", "with": {...}}
+CONVERSIONS = (
+    "audio_to_midi_clip", "create_drum_rack_from_audio_clip", "create_midi_track_from_drum_pad", "create_midi_track_with_simpler",
+    "is_convertible_to_midi", "move_devices_on_track_to_new_drum_rack_pad", "sliced_simpler_to_drum_rack",
+)
 MAKES = ("Clip.WarpMarker", "Clip.MidiNoteSpecification", "Envelope.EnvelopeEvent")
 NOTE_FIELDS = ("pitch", "start_time", "duration", "velocity", "mute", "probability", "velocity_deviation", "release_velocity")
 
@@ -215,7 +219,8 @@ class LivesetMCP(ControlSurface):
 
     def _op_hello(self, o):
         a = Live.Application.get_application()
-        return {"bridge": VERSION, "live": "%d.%d.%d" % (a.get_major_version(), a.get_minor_version(), a.get_bugfix_version())}
+        live = "%d.%d.%d" % (a.get_major_version(), a.get_minor_version(), a.get_bugfix_version())
+        return {"bridge": VERSION, "live": live, "library": os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))}
 
     def _op_get(self, o):
         """path [+ fields]: a value, or several fields of one object."""
@@ -567,6 +572,45 @@ class LivesetMCP(ControlSurface):
         self._start(step, finish, 2)
         return True
 
+    def _op_convert(self, o):
+        """Live's own conversions: sound into notes, a loop into a drum rack, a clip into a Simpler. Some finish later."""
+        if o["how"] not in CONVERSIONS:
+            raise Refused("cannot convert %r" % (o["how"],))
+        args = [self._value(a) for a in o.get("args", [])]
+        if "notes" in o:
+            args.append(getattr(Live.Conversions.AudioToMidiType, public(o["notes"] + "_to_midi")))
+        return plain(getattr(Live.Conversions, o["how"])(self.song(), *args))
+
+    def _op_to_slot(self, o):
+        """A copy of an arrangement clip in an empty slot. Live has no command for that, so the clip is made again."""
+        clip, slot = self._at(o["path"]), self._at(o["to"])
+        if slot.has_clip:
+            raise Refused("that slot is not empty")
+        if clip.is_midi_clip:
+            slot.create_clip(max(clip.loop_end - clip.loop_start, 0.25))
+            new, fields = slot.clip, ()
+            spec = Live.Clip.MidiNoteSpecification
+            new.add_new_notes(tuple(spec(**{f: getattr(n, f) for f in NOTE_FIELDS}) for n in clip.get_all_notes_extended()))
+        else:
+            slot.create_audio_clip(clip.file_path)
+            new, fields = slot.clip, ("warping", "warp_mode", "gain", "pitch_coarse", "pitch_fine", "ram_mode")
+        try:
+            for f in fields + ("name", "color", "groove", "signature_numerator", "signature_denominator"):
+                if getattr(clip, f, None) is not None:
+                    setattr(new, f, getattr(clip, f))
+            if not clip.is_midi_clip and clip.warping:
+                same_warp(clip, new)
+            new.looping = True  # only then do both pairs of places exist
+            for a, b in (("loop_start", "loop_end"), ("start_marker", "end_marker")):
+                pair = ((b, getattr(clip, b)), (a, getattr(clip, a)))
+                for f, v in pair if pair[0][1] > getattr(new, a) else pair[::-1]:
+                    setattr(new, f, v)
+            new.looping = clip.looping
+        except Exception:
+            slot.delete_clip()
+            raise
+        return True
+
     def _op_history(self, o):
         """undo or redo; not a step in the undo history itself."""
         if o["method"] not in ("undo", "redo"):
@@ -608,8 +652,15 @@ class LivesetMCP(ControlSurface):
         return v
 
     def _fields(self, x, names):
-        """Field names as in pluck. "knob@text" gives a knob's value the way Live shows it."""
-        return {n: shown(pluck(x, n[:-5]) if n != "@text" else x) if n.endswith("@text") else plain(pluck(x, n)) for n in names}
+        """Field names as in pluck. "knob@text" gives a knob's value the way Live shows it, "@id" a number that is only its own."""
+        def field(n):
+            if n == "@id":
+                return x._live_ptr
+            if n.endswith("@text"):
+                return shown(x if n == "@text" else pluck(x, n[:-5]))
+            return plain(pluck(x, n))
+
+        return {n: field(n) for n in names}
 
 
 class Far:
@@ -687,6 +738,20 @@ def pluck(x, name):
     if every:
         return [pluck(q, rest) if rest else q for q in x]
     return pluck(x, rest) if rest and x is not None else x
+
+
+def same_warp(clip, new):
+    """Gives one audio clip the warp markers of another one with the same file."""
+    want = [(m.sample_time, m.beat_time) for m in clip.warp_markers][:-1]  # the last one only holds the tempo of the end
+    have = [(m.sample_time, m.beat_time) for m in new.warp_markers][:-1]
+    near = lambda m, all: any(abs(m[0] - q[0]) < 1.0 and abs(m[1] - q[1]) < 0.0001 for q in all)
+    if len(want) == len(have) and all(near(m, have) for m in want):
+        return
+    for m in reversed(have[1:]):
+        new.remove_warp_marker(m[1])
+    for sample, beat in want:
+        if not near((sample, beat), have[:1]):
+            new.add_warp_marker(Live.Clip.WarpMarker(sample_time=sample, beat_time=beat))
 
 
 def shown(knob):

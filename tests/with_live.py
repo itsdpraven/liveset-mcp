@@ -1,6 +1,6 @@
 """Tries every tool in a real, running Live: python -I tests/with_live.py path/to/liveset-mcp [part ...]
 
-The parts are sound, editing and (Windows) window; all of them if none is named. Only works in a new, never saved
+The parts are sound, editing, making and (Windows) window; all of them if none is named. Only works in a new, never saved
 set, so that nobody's song is used for testing. It is silent.
 """
 import json
@@ -14,7 +14,7 @@ import time
 import wave
 
 PROGRAM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "liveset-mcp"
-PARTS = sys.argv[2:] or ["sound", "editing"] + ["window"] * (sys.platform == "win32")
+PARTS = sys.argv[2:] or ["sound", "editing", "making"] + ["window"] * (sys.platform == "win32")
 
 
 def run(tool, **args):
@@ -272,6 +272,119 @@ def editing():
     assert "tempo" in do("look", path="song", manual=True)["tempo"][1].lower()
 
 
+def write(name, seconds, wave_at):
+    """A sound of our own: wave_at gives the value from -1 to 1 at every second."""
+    file = os.path.join(folder, name)
+    with wave.open(file, "wb") as w:
+        w.setparams((1, 2, 44100, 0, "NONE", ""))
+        w.writeframes(b"".join(struct.pack("<h", int(32767 * wave_at(i / 44100))) for i in range(int(44100 * seconds))))
+    return file
+
+
+def making():
+    empty_set()
+    # a voice that sings A, C, pauses, and sings E; and four bars of a beat at 120
+    sung = [(0.5, 0.4, 220.0), (0.9, 0.4, 261.63), (2.3, 0.6, 329.63)]
+
+    def voice(t):
+        for at, long, hz in sung:
+            if at <= t < at + long:
+                edge = min(1, (t - at) / 0.02, (at + long - t) / 0.02)
+                return 0.15 * edge * sum(math.sin(math.tau * hz * k * t) / k for k in range(1, 6))
+        return 0
+
+    def drum(t):
+        beat, since = divmod(t, 0.5)
+        return 0.7 * math.exp(-20 * since) * math.sin(math.tau * (60 if beat % 2 == 0 else 220) * since)
+
+    voice, drum = write("voice.wav", 3.5, voice), write("beat.wav", 8, drum)
+    got = do("analyze", file=voice, attacks=True)
+    assert len(got["phrases"]) == 2 and [n[0] for p in got["phrases"] for n in p["notes"]] == ["A2", "C3", "E3"], got
+    near(got["phrases"][1]["from"], 2.3, 0.06)
+    near(do("analyze", file=drum)["tempo"]["bpm"], 120, 0.1)
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds")
+    near(do("measure", file=os.path.join(here, "tone.opus"))["seconds"], 1, 0.05)
+
+    # one line out of a recording, a voice message from a phone, and where they are heard
+    do("add_track", kind="audio", name="M Audio")
+    do("add_clip", track="M Audio", at=8, file=voice, part=[2.2, 3.0], name="Line")
+    do("edit_clip", track="M Audio", clip="Line", warping=False)
+    got = do("analyze", track="M Audio", clip="Line")
+    near(got["seconds"], 0.8, 0.01)
+    near(got["phrases"][0]["heard at beat"][0], 8.2, 0.15)
+    for i, end in enumerate(("m4a", "opus")):
+        do("add_clip", track="M Audio", at=16 + 8 * i, file=os.path.join(here, "tone." + end), name=end)
+
+    # words, with a pretend speech program that is set up in a place of its own
+    away = dict(os.environ, LIVESET_MCP_SESSION=os.path.join(folder, "session.json"))
+    ask = lambda *a: subprocess.run([PROGRAM, *a], capture_output=True, text=True, encoding="utf-8", env=away)
+    question = json.dumps({"file": voice, "from": 0.4, "words": True})
+    assert "no speech program is set up" in ask("call", "analyze", question).stderr
+    script = os.path.join(folder, "pretend.py")
+    with open(script, "w") as f:
+        f.write("import json, sys, wave\nw = wave.open(sys.argv[2])\nassert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)\nprint(json.dumps([[sys.argv[1], 0.1, 0.4], ['you', 2.0, 2.4]]))")
+    assert "does not work" in ask("words", sys.executable, script + ".missing").stderr
+    assert ask("words", sys.executable, script, "hello").returncode == 0
+    got = [p["words"] for p in json.loads(ask("call", "analyze", question).stdout)["phrases"]]
+    assert got == [[["hello", 0.5, 0.8]], [["you", 2.4, 2.8]]], got
+
+    # another recording with the same name and length, as phones make them, is not mistaken for the first
+    os.mkdir(os.path.join(folder, "other"))
+    other = write(os.path.join("other", "voice.wav"), 3.5, lambda t: 0.3 * math.sin(math.tau * 500 * t))
+    do("add_clip", track="M Audio", at=32, file=other, part=[2.2, 3.0], name="Other")
+    do("add_clip", track="M Audio", at=36, file=voice, part=[2.2, 3.0], name="Again")
+    files = {c["name"]: c["file"] for c in do("track", track="M Audio")["clips"]}
+    assert files["Other"] != files["Line"] == files["Again"], files
+    for c in ("Other", "Again"):
+        do("delete_clip", track="M Audio", clip=c)
+
+    # sound into parts
+    do("add_clip", track="M Audio", at=40, file=drum, name="Beat")
+    got = do("convert", track="M Audio", clip="Beat", to="slices", regions=8, name="M Slices")["new"][0]
+    assert got["track"] == "M Slices" and got["clips"][0]["from"] == 40 and got["clips"][0]["notes"] == 8, got
+    assert [round(n[1]) for n in do("read_notes", track="M Slices", clip=1)["notes"]] == [0, 2, 4, 6, 8, 10, 12, 14]
+    got = do("convert", track="M Audio", clip="Beat", to="drums", name="M Drums")["new"][0]
+    assert got["track"] == "M Drums" and got["clips"][0]["notes"] >= 12, got
+    assert do("convert", track="M Audio", clip="Beat", to="simpler", name="M Simpler")["new"][0]["track"] == "M Simpler"
+    assert do("convert", track="M Audio", clip="Beat", to="pad", name="M Pad")["new"][0]["track"] == "M Pad"
+    do("edit_clip", track="M Audio", clip="Beat", warp_markers={"add": [[1.0, 2.25]]})
+    do("arrange_clip", track="M Audio", clip="Beat", copy_to_slot=1)
+    beats = [do("look", path="song/tracks/%d/%s/warp_markers/1" % (names().index("M Audio"), c), fields=["beat_time"]) for c in ("clip_slots/0/clip", "arrangement_clips/3")]
+    assert beats == [{"beat_time": 2.25}] * 2, beats
+    assert "MIDI clip" in refused("convert", track="M Slices", clip=1, to="melody")
+
+    # a kit of one's own
+    do("add_track", kind="midi", name="M Kit")
+    pads = [{"file": drum, "part": [0, 0.4], "note": "C1", "name": "Low", "transpose": -5, "volume_db": -3}, {"file": drum, "part": [0.5, 0.9], "name": "High", "decay_ms": 120, "choke": 1, "pan": -20}]
+    assert do("drum_rack", track="M Kit", name="M Rack", pads=pads) == {"rack": "M Rack", "pads": [["C1", "Low"], ["C#1", "High"]]}
+    knobs = lambda: {k["name"]: k["shows"] for k in do("knobs", track="M Kit", device="M Rack > Low > 1")["knobs"]}
+    assert knobs()["Transpose"] == "-5 st", knobs()
+    do("drum_rack", track="M Kit", device="M Rack", pads=[{"file": tone, "note": "C1", "name": "Other"}])
+    assert [c["name"] for c in do("track", track="M Kit")["devices"][0]["chains"]] == ["Other", "High"]
+    if sys.platform == "win32":  # these two only exist in Live's menus
+        assert do("convert", track="M Audio", clip="Beat", to="groove", name="M Groove")["groove"] == "M Groove"
+        do("edit_clip", track="M Slices", clip=1, groove="M Groove")
+        assert do("edit_clip", track="M Slices", clip=1)["groove"] == "M Groove"
+        do("edit_clip", track="M Slices", clip=1, groove="")
+        got = do("convert", track="M Audio", clip="Beat", to="stems", stems=["drums", "bass"])["new"]
+        assert [(t["track"], t["clips"][0]["from"], t["clips"][0]["to"]) for t in got] == [("Drums Beat", 40, 56), ("Bass Beat", 40, 56)], got
+        got = do("track", track="M Audio")
+        assert len(got["clips"]) == 4 and [c["slot"] for c in got["session clips"]] == [1], "the copy it worked with is gone"
+
+    # what was cut out and converted lies in Live's library now; this was only a test
+    mine = {c["file_path"] for i in range(len(names())) if names()[i] == "M Audio" for c in [do("look", path="song/tracks/%d/arrangement_clips/%d" % (i, n), fields=["file_path"]) for n in range(3)]}
+    assert all(os.path.basename(os.path.dirname(f)) == "Imported" for f in mine), mine
+    imported = os.path.dirname(mine.pop())
+    for t in ("M Audio", "M Kit"):
+        do("delete_track", track=t)
+    for f in ("voice 2.20-3.00.wav", "voice 2.20-3.00 2.wav", "tone.wav", "tone 2.wav", "beat 0.00-0.40.wav", "beat 0.50-0.90.wav"):
+        for end in ("", ".asd"):
+            try:
+                os.remove(os.path.join(imported, f + end))
+            except OSError:
+                pass  # Live may still hold it
+
+
 def window():
     empty_set()
     assert any("Export Audio" in c for c in do("menu")["commands"])
@@ -353,7 +466,7 @@ def window():
 
 for part in PARTS:
     began = time.time()
-    {"sound": sound, "editing": editing, "window": window}[part]()
+    {"sound": sound, "editing": editing, "making": making, "window": window}[part]()
     print("%s: fine (%d s)" % (part, time.time() - began))
 listed = {line.split()[0] for line in subprocess.run([PROGRAM, "tools"], capture_output=True, text=True, encoding="utf-8").stdout.splitlines()}
 with open(__file__, encoding="utf-8") as f:

@@ -233,6 +233,24 @@ impl Server {
     }
 }
 
+/// Chooses a menu command for the clip in a slot, and then sets switches and presses buttons in the dialog it opens.
+pub(super) fn on_clip(
+    live: &mut Live,
+    track: &str,
+    slot: usize,
+    command: &str,
+    dialog: &[(&str, Option<bool>)],
+) -> anyhow::Result<serde_json::Value> {
+    live.may_change()?;
+    work::on_clip(live, track, slot, command, dialog)
+}
+
+/// Chooses from a menu in the view of a clip.
+pub(super) fn clip_menu(live: &mut Live, track: &str, clip: &str, menu: &str, value: &str) -> anyhow::Result<()> {
+    live.may_change()?;
+    work::clip_menu(live, track, clip, menu, value)
+}
+
 #[cfg(not(windows))]
 mod work {
     use super::*;
@@ -248,6 +266,12 @@ mod work {
         bail!(NOT_YET)
     }
     pub fn arrange_tracks(_: &mut Live, _: &ArrangeTracks) -> Result<Value> {
+        bail!(NOT_YET)
+    }
+    pub fn on_clip(_: &mut Live, _: &str, _: usize, _: &str, _: &[(&str, Option<bool>)]) -> Result<Value> {
+        bail!(NOT_YET)
+    }
+    pub fn clip_menu(_: &mut Live, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
         bail!(NOT_YET)
     }
     pub fn edit_time(_: &mut Live, _: &EditTime) -> Result<Value> {
@@ -684,6 +708,68 @@ mod work {
         }
         let c = s.choose(c)?;
         Ok(json!({"chose": c.path, "windows": wait_for_progress(&s, &before)}))
+    }
+
+    pub fn clip_menu(live: &mut Live, track: &str, clip: &str, menu: &str, value: &str) -> Result<()> {
+        let s = open()?;
+        quiet(&s)?;
+        let pick = |field: &str, path: &str| json!({"op": "set", "path": "song/view", "field": field, "value": {"path": path}});
+        live.ops(vec![
+            pick("selected_track", track),
+            pick("detail_clip", clip),
+            call("app/view", "show_view", json!(["Detail/Clip"])),
+        ])?;
+        sleep(Duration::from_millis(400));
+        let step = Step {
+            name: menu.into(),
+            inside: None,
+            nth: None,
+            value: Some(value.into()),
+            on: None,
+        };
+        one(&s, None, &step, &mut vec![])
+    }
+
+    pub fn on_clip(live: &mut Live, track: &str, slot: usize, command: &str, dialog: &[(&str, Option<bool>)]) -> Result<Value> {
+        let s = open()?;
+        quiet(&s)?;
+        let was = live.get("app/view/focused_document_view")?;
+        let place = format!("{track}/clip_slots/{slot}");
+        let pick = |field: &str, path: &str| json!({"op": "set", "path": "song/view", "field": field, "value": {"path": path}});
+        live.ops(vec![
+            pick("selected_track", track),
+            call("app/view", "show_view", json!(["Session"])),
+            pick("highlighted_clip_slot", &place),
+            call("app/view", "focus_view", json!(["Session"])),
+        ])?;
+        sleep(Duration::from_millis(300));
+        let before = s.windows();
+        let work = || -> Result<Value> {
+            s.choose(command)?;
+            after(&s);
+            for (name, on) in dialog {
+                let step = Step {
+                    name: (*name).into(),
+                    inside: None,
+                    nth: None,
+                    value: None,
+                    on: *on,
+                };
+                if let Err(e) = one(&s, None, &step, &mut vec![]) {
+                    if let Some(w) = s.dialog() {
+                        let all = s.items(&w)?;
+                        let _ = find(&all, "Cancel", None, 0, &["button"]).and_then(|i| i.press());
+                    }
+                    return Err(e.context(format!("in the dialog of {command:?}")));
+                }
+            }
+            Ok(wait_for_progress(&s, &before))
+        };
+        let done = work();
+        if was == "Arranger" && s.dialog().is_none() {
+            live.op(call("app/view", "focus_view", json!(["Arranger"])))?;
+        }
+        done
     }
 
     pub fn look(p: &Look) -> Result<(String, Option<String>)> {

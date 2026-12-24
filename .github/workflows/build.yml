@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -32,6 +32,8 @@ jobs:
         if: runner.os == 'Windows'
 
   # Every system tests, builds and uploads its own program, so a missing machine holds up only itself.
+  # Both Mac programs come from an Intel machine: GitHub often has no Apple silicon one free for 15 minutes
+  # and then gives up. That one cannot run the other program, so apple-silicon.yml tests it separately.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -40,9 +42,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, file: liveset-mcp.exe, name: liveset-mcp-windows.exe }
-          - { os: macos-latest, target: aarch64-apple-darwin, file: liveset-mcp, name: liveset-mcp-mac-apple-silicon }
-          - { os: macos-15-intel, target: x86_64-apple-darwin, file: liveset-mcp, name: liveset-mcp-mac-intel }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, runs: true, file: liveset-mcp.exe, name: liveset-mcp-windows.exe }
+          - { os: macos-15-intel, target: aarch64-apple-darwin, runs: false, file: liveset-mcp, name: liveset-mcp-mac-apple-silicon }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, runs: true, file: liveset-mcp, name: liveset-mcp-mac-intel }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -54,6 +56,7 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
       - run: test "v$(cargo pkgid | sed 's/.*[#@]//')" = "$GITHUB_REF_NAME"
       - run: cargo test --locked --target ${{ matrix.target }}
+        if: matrix.runs
       - run: $([ "$RUNNER_OS" = Windows ] && echo python || echo python3) -I tests/test_bridge.py
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/${{ matrix.file }} ${{ matrix.name }}

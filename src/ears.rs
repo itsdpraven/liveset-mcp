@@ -1,4 +1,4 @@
-//! Measuring a WAV file: loudness, peaks, tone and stereo width.
+//! Measuring a sound file: loudness, peaks, tone and stereo width.
 
 use anyhow::{Context, Result, bail};
 use ebur128::{EbuR128, Mode};
@@ -36,9 +36,13 @@ fn round(x: f64) -> Value {
 }
 
 impl Sound {
-    /// Reads a WAV file, or the part of it from `from` to `to` in seconds.
+    /// Reads a sound file, or the part of it from `from` to `to` in seconds.
     pub fn read(path: &Path, from: f64, to: Option<f64>) -> Result<Self> {
-        let mut r = hound::WavReader::open(path).with_context(|| format!("cannot read {} as a WAV file", path.display()))?;
+        let wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        // The short way for WAV files; the few kinds it does not know go the long way.
+        let Some(mut r) = wav.then(|| hound::WavReader::open(path).ok()).flatten() else {
+            return crate::audio::decode(path, to)?.part(from, to);
+        };
         let spec = r.spec();
         let (n, rate) = (spec.channels as usize, spec.sample_rate);
         let first = (from.max(0.0) * f64::from(rate)) as u32;
@@ -63,6 +67,58 @@ impl Sound {
         };
         let channels = (0..n).map(|c| all.iter().skip(c).step_by(n).copied().collect()).collect();
         Ok(Self { rate, channels })
+    }
+
+    fn part(mut self, from: f64, to: Option<f64>) -> Result<Self> {
+        let all = self.seconds();
+        let at = |t: f64| ((t.max(0.0) * f64::from(self.rate)) as usize).min(self.channels[0].len());
+        let (first, last) = (at(from), to.map_or(self.channels[0].len(), at));
+        if first >= last {
+            bail!("that part is empty; the file is {all:.2} seconds long");
+        }
+        for c in &mut self.channels {
+            c.truncate(last);
+            c.drain(..first);
+        }
+        Ok(self)
+    }
+
+    /// As a WAV file: with 32 bit floating point nothing gets lost or clipped, but some programs only know 16 bit.
+    pub fn write(&self, path: &Path, simple: bool) -> Result<()> {
+        let spec = hound::WavSpec {
+            channels: self.channels.len() as u16,
+            sample_rate: self.rate,
+            bits_per_sample: if simple { 16 } else { 32 },
+            sample_format: if simple {
+                hound::SampleFormat::Int
+            } else {
+                hound::SampleFormat::Float
+            },
+        };
+        let mut w = hound::WavWriter::create(path, spec).with_context(|| format!("cannot write {}", path.display()))?;
+        for i in 0..self.channels[0].len() {
+            for c in &self.channels {
+                if simple {
+                    w.write_sample((c[i].clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
+                } else {
+                    w.write_sample(c[i])?;
+                }
+            }
+        }
+        Ok(w.finalize()?)
+    }
+
+    /// Fades both ends in this many seconds, so that a cut does not click.
+    pub fn soften(&mut self, seconds: f64) {
+        for c in &mut self.channels {
+            let n = ((seconds * f64::from(self.rate)) as usize).min(c.len() / 2);
+            let last = c.len() - 1;
+            for i in 0..n {
+                let g = i as f32 / n as f32;
+                c[i] *= g;
+                c[last - i] *= g;
+            }
+        }
     }
 
     pub fn seconds(&self) -> f64 {

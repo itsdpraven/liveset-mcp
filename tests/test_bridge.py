@@ -42,7 +42,7 @@ class Knob:
 
 class Track:
     def __init__(self, name):
-        self.name, self.knob, self._hidden = name, Knob(), "secret"
+        self.name, self.knob, self._hidden, self._live_ptr = name, Knob(), "secret", id(self)
 
     def shout(self, times):
         return self.name.upper() * times
@@ -112,6 +112,9 @@ assert c.ask(op="get", path="song/tempo", id=7) == {"id": 7, "result": 124.0}
 assert c.ask(op="get", path="song/tracks/1/name")["result"] == "Bass"
 assert c.ask(op="list", path="song/tracks", fields=["name", "knob.value", "knob@text", "missing"])["result"][0] == {"name": "Kick", "knob.value": 0.5, "knob@text": "50 %", "missing": None}
 assert c.ask(op="get", path="song", fields=["tracks[].name", "endless"])["result"] == {"tracks[].name": ["Kick", "Bass"], "endless": None}
+ids = [t["@id"] for t in c.ask(op="list", path="song/tracks", fields=["@id"])["result"]]
+assert len(set(ids)) == 2, "every object has a number of its own"
+assert os.path.samefile(c.ask(op="hello")["result"]["library"], pathlib.Path(__file__).resolve().parents[2])
 assert Song.steps == 0, "reading is not an undo step"
 assert c.ask(op="set", path="song/tracks/0/knob", field="value", value=0.25)["result"] is True and SONG.tracks[0].knob.value == 0.25
 assert c.ask(op="call", path="song/tracks/0", method="shout", args=[2])["result"] == "KICKKICK"
@@ -131,7 +134,7 @@ Song.steps = 303
 for bad in (
     dict(op="get", path="song/__class__"), dict(op="get", path="song/tracks/0/_hidden"), dict(op="get", path="os/environ"), dict(op="get", path="song/nothing"),
     dict(op="get", path="song", fields=["__dict__"]), dict(op="get", path="song", fields=["tracks[].__class__"]), dict(op="get", path="song", fields=["_hidden@text"]),
-    dict(op="call", path="song", method="__init__"), dict(op="set", path="song", field="__class__", value=1), dict(op="eval", code="1"), dict(op="_run"), dict(op="history", method="quit"), {},
+    dict(op="call", path="song", method="__init__"), dict(op="set", path="song", field="__class__", value=1), dict(op="eval", code="1"), dict(op="_run"), dict(op="history", method="quit"), dict(op="convert", how="__init__"), dict(op="convert", how="audio_to_midi_clip", args=[], notes="_x"), {},
 ):
     assert "error" in c.ask(**bad), bad
 c.s.sendall(b"this is not json\n")

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// In the order Live counts them.
 const LAUNCH: [&str; 15] = [
@@ -136,6 +136,8 @@ struct EditClip {
     /// Like "#ff8800"; Live takes the closest color it has.
     color: Option<String>,
     muted: Option<bool>,
+    /// Play it backwards, sound or notes (on Windows). Once more turns it back.
+    reverse: Option<bool>,
     looping: Option<bool>,
     /// [start, end] in beats inside the clip. For a clip that does not loop this is the part that plays.
     r#loop: Option<[f64; 2]>,
@@ -191,6 +193,12 @@ struct ArrangeClip {
     copy_to_slot: Option<usize>,
     /// With move_to, copy_to or copy_to_slot: onto this track.
     to_track: Option<Which>,
+    /// Audio clips (on Windows): let it fade in over this many beats.
+    fade_in: Option<f64>,
+    /// Let it fade out over this many beats.
+    fade_out: Option<f64>,
+    /// Blend it into the clip that follows without a gap, over this many beats around the cut.
+    crossfade: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -361,6 +369,8 @@ struct Sections {
 struct Song {
     /// Like "4/4".
     signature: Option<String>,
+    /// Change to that signature from this beat of the arrangement on, instead of at the start (on Windows).
+    signature_from: Option<f64>,
     /// Root note of the scale: C, C#, D ... B.
     key: Option<String>,
     /// Live's name of the scale: Major, Minor, Dorian ...
@@ -735,7 +745,7 @@ impl Server {
             }
             if no_groove && live.get(&format!("{path}/has_groove"))? == true {
                 // Scripts can only give a clip another groove, not take it away.
-                super::window::clip_menu(live, &t.path, &path, "Clip Groove", "None")?;
+                super::window::clip_menu(live, &t.path, &path, "Clip Groove", Some("None"))?;
             }
             if let Some(q) = &p.quantize {
                 let grid = choice("grid", &q.grid, &GRID)?;
@@ -747,6 +757,19 @@ impl Server {
                 }
             }
             live.ops(ops)?;
+            if p.reverse == Some(true) {
+                let file = |live: &mut Live| live.get(&format!("{path}/file_path")).unwrap_or(Value::Null);
+                let before = file(live);
+                super::window::clip_menu(live, &t.path, &path, "Reverse", None)?;
+                // For sound Live writes a new file with the sound backwards, or goes back to the one it had.
+                let start = Instant::now();
+                while !before.is_null() && file(live) == before {
+                    if start.elapsed() > Duration::from_secs(20) {
+                        bail!("Live did not reverse the clip");
+                    }
+                    sleep(Duration::from_millis(100));
+                }
+            }
             clip_state(live, &path)
         })
         .await
@@ -777,6 +800,21 @@ impl Server {
             }
             let c = live.fields(&path, &["start_time", "end_time"])?;
             let (start, end) = (c["start_time"].as_f64().unwrap_or(0.0), c["end_time"].as_f64().unwrap_or(0.0));
+            if p.fade_in.is_some() || p.fade_out.is_some() || p.crossfade.is_some() {
+                if p.split_at.is_some() || p.keep.is_some() || p.cut_out.is_some() || p.move_to.is_some() || p.copy_to.is_some() {
+                    bail!("fades go on their own: first cut or move, then fade");
+                }
+                if live.get(&format!("{path}/is_audio_clip"))? != true {
+                    bail!("only audio clips have fades");
+                }
+                let next = live.list(&format!("{}/arrangement_clips", t.path), &["start_time"])?;
+                if p.crossfade.is_some() && !next.iter().any(|c| (c["start_time"].as_f64().unwrap_or(-1.0) - end).abs() < 1e-3) {
+                    bail!("no clip starts at {end}, where this one ends, so there is nothing to blend into");
+                }
+                let f = super::window::Fades { start, end, fade_in: p.fade_in, fade_out: p.fade_out, into_next: p.crossfade };
+                super::window::fades(live, &t.path, &f)?;
+                return Ok(json!({"fades": {"in": p.fade_in, "out": p.fade_out, "crossfade": p.crossfade}, "clip": [start, end]}));
+            }
             let same = |a: f64, b: f64| json!([a, b, a]);
             let (take, go) = match (p.split_at, p.keep, p.cut_out, p.move_to, p.copy_to) {
                 (Some(mut at), None, None, None, None) => {
@@ -795,7 +833,7 @@ impl Server {
                 }
                 (None, None, None, Some(at), None) => (vec![json!([start, end, at])], true),
                 (None, None, None, None, Some(at)) => (at.iter().map(|b| json!([start, end, b])).collect::<Vec<_>>(), false),
-                _ => bail!("give exactly one of split_at, keep, cut_out, move_to, copy_to and copy_to_slot"),
+                _ => bail!("give exactly one of split_at, keep, cut_out, move_to, copy_to and copy_to_slot, or fades"),
             };
             live.op(json!({"op": "pieces", "path": path, "to": target.path, "take": take, "move": go}))?;
             let clips = live.list(&format!("{}/arrangement_clips", target.path), &["name", "start_time", "end_time"])?;
@@ -1109,11 +1147,18 @@ impl Server {
                 gone.push(now[w.find("section", &names)?]["time"].clone());
             }
             live.ops(ops)?;
-            let new: Vec<Value> = p.add.iter().flatten().map(|s| json!([s.beat, s.name])).collect();
-            if !new.is_empty() || !gone.is_empty() {
-                let many = new.len() + gone.len();
-                live.op(json!({"op": "cues", "add": new, "remove": gone}))?;
-                finish(live, many as f64 + 10.0)?;
+            if !gone.is_empty() {
+                locators(live, &json!([]), &json!(gone))?;
+            }
+            for s in p.add.iter().flatten() {
+                let new = json!([[s.beat, s.name]]);
+                if let Err(e) = locators(live, &new, &json!([])) {
+                    if !format!("{e:#}").contains("between two") {
+                        return Err(e);
+                    }
+                    super::window::locator_at(live, s.beat).map_err(|w| e.context(format!("{w:#}")))?;
+                    locators(live, &new, &json!([]))?; // it is there now and only gets its name
+                }
             }
             let all = cues(live)?;
             if let Some(w) = &p.go_to {
@@ -1132,7 +1177,13 @@ impl Server {
     async fn song(&self, Parameters(p): Parameters<Song>) -> Answer {
         self.live(move |live| {
             let mut ops = vec![];
-            if let Some(s) = &p.signature {
+            if p.signature_from.is_some() && p.signature.is_none() {
+                bail!("which signature?");
+            }
+            if let (Some(s), Some(at)) = (&p.signature, p.signature_from) {
+                signature(s)?;
+                super::window::signature_at(live, at, s)?;
+            } else if let Some(s) = &p.signature {
                 let (a, b) = signature(s)?;
                 ops.extend([set("song", "signature_numerator", a), set("song", "signature_denominator", b)]);
             }
@@ -1493,6 +1544,14 @@ impl Server {
         })
         .await
     }
+}
+
+/// Adds locators ([[beat, name], ...]) and removes them ([beat, ...]).
+pub(super) fn locators(live: &mut Live, add: &Value, remove: &Value) -> Result<()> {
+    let many = [add, remove].iter().filter_map(|v| v.as_array()).map(Vec::len).sum::<usize>();
+    live.op(json!({"op": "cues", "add": add, "remove": remove}))?;
+    finish(live, many as f64 + 10.0)?;
+    Ok(())
 }
 
 /// Puts the loop there. Live refuses a start behind the old end, so it makes room first.

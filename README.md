@@ -4,7 +4,7 @@ Lets an AI assistant work inside the Ableton Live set you have open: read it, ch
 
 It is one small program written in Rust that speaks [MCP](https://modelcontextprotocol.io), so it works with Claude Code, Claude Desktop, Cursor and other MCP clients. No account, no telemetry, no network access.
 
-> Tested with Live 12.4 on Windows 11. The macOS paths are written but nobody has tried them yet, and eight of the 49 tools [need Windows](#lives-own-window-windows-only) so far. Reports are welcome.
+> Tested with Live 12.4 on Windows 11. The macOS paths are written but nobody has tried them yet, and nine of the 50 tools [need Windows](#lives-own-window-windows-only) so far. Reports are welcome.
 > This is an independent project, not made or endorsed by Ableton.
 
 ## What is different here
@@ -14,7 +14,7 @@ It is one small program written in Rust that speaks [MCP](https://modelcontextpr
 - **Knobs in the units you see.** "-6 dB", "1.2 kHz", "30 %", "Lowpass". The program asks Live what each knob would show and finds the right position, so no curves are guessed.
 - **Names, not index numbers.** `"track": "Bass"`, `"clip": "Chorus"`, `"device": "Drum Rack > Kick > Simpler"`. A wrong name gets a list of the right ones.
 - **Automation in the arrangement.** Live's interface for scripts has no way to write it there. `automation` does it anyway, for any knob, volume, pan, send or the tempo, then reads the curve back and compares. Your clips stay as they are.
-- **Live's own commands.** Freeze, bounce, consolidate, export, save: on Windows the tools can use every menu command and dialog of Live, by name, without moving your mouse or bringing Live to the front.
+- **Everything in the window.** Freeze, bounce, consolidate, export, save, fades, right-click menus, key mappings, Live's note generators: on Windows the tools can use every menu command, dialog, button and knob of Live by name, and click, drag and type where something has no name. Your own mouse stays free and Live can stay in the background.
 - **One change, one undo.** Nearly every tool call is one step in Live's undo history. The tools that use Live's own window can take a few.
 - **Careful by design.** See [Safety](#safety).
 
@@ -98,9 +98,9 @@ Now ask for something: *"What is in my set?"*, *"Is the bass louder than the kic
 
 | Tool | What it does |
 |---|---|
-| `add_clip`, `delete_clip`, `clip_to_arrangement` | Clips in the arrangement and in session slots, MIDI or from a sound file |
-| `edit_clip` | Name, color, loop, markers, gain, pitch, warping, launch settings, groove, quantize, crop, key |
-| `arrange_clip` | Cut, trim, move and copy clips in the arrangement |
+| `add_clip`, `delete_clip`, `clip_to_arrangement` | Clips in the arrangement and in session slots: MIDI, from a sound file or from a MIDI file |
+| `edit_clip` | Name, color, loop, markers, gain, pitch, warping, launch settings, groove, quantize, crop, key; on Windows also reverse |
+| `arrange_clip` | Cut, trim, move and copy clips in the arrangement; on Windows also fades and crossfades |
 | `read_notes`, `write_notes`, `edit_notes` | MIDI notes by name (C3 is note 60, as in Live); transpose, snap, loosen, lengths, velocities, chance |
 
 ### The song
@@ -109,7 +109,7 @@ Now ask for something: *"What is in my set?"*, *"Is the bass louder than the kic
 |---|---|
 | `automation`, `read_automation` | Write and read automation, in the arrangement or in a session clip |
 | `sections` | The named sections (locators) |
-| `song` | Time signature, key, metronome, quantization, swing, punch, Link |
+| `song` | Time signature (on Windows also a change in the middle), key, metronome, quantization, swing, punch, Link |
 | `transport` | Play, stop, position, tempo, loop |
 | `scenes`, `launch`, `record` | The session view: scenes, starting clips, recording, capturing what was just played |
 | `undo`, `dialog` | Undo and redo; read and answer Live's dialogs |
@@ -123,8 +123,9 @@ Now ask for something: *"What is in my set?"*, *"Is the bass louder than the kic
 | `export` | Live's own export: the mix, all tracks or one track, as WAV, AIFF, FLAC or MP3 |
 | `edit_time` | Insert, delete or repeat a stretch of time in the whole arrangement |
 | `arrange_tracks` | Move and group tracks; sidechains stay connected |
-| `menu` | Every command in Live's menu bar |
-| `screen`, `press` | Read Live's window and dialogs, and use what is in them |
+| `menu` | Every command in Live's menu bar, also on an exact stretch of time of one track or of all |
+| `map_control` | Keys of the computer keyboard and knobs of a MIDI controller for any control in Live |
+| `screen`, `press` | Read Live's window and dialogs, and use what is in them: by name, or with clicks, right-clicks, drags, the wheel, keys and typing |
 
 Every tool can be used without an assistant too, which is handy in scripts:
 
@@ -157,15 +158,13 @@ Any other program works as well: it gets the path of a WAV file (one channel, 16
 - `listen` puts the set back the way it was and only ever deletes tracks it named itself. Live still counts this as changes, so it will ask about saving.
 - Nothing in the set is changed while a dialog is open in Live. A person cannot do that either, and Live can crash from it.
 - `open_set` refuses while the open set has unsaved changes, and `export` does not replace a file unless it is told to.
-- On Windows, `menu`, `screen` and `press` can reach everything in Live's window, its settings included. They look at Live's windows only, not at other programs.
+- On Windows, `menu`, `screen` and `press` can reach everything in Live's window, its settings included. They look at Live's windows only, not at other programs, and their clicks and keys go to Live alone. While you click or type in Live yourself, they wait.
 - An assistant with these tools can delete things in the open set, and save over your file. Ask it for a safety copy first (`save` with `copy`), or work in a copy.
 
 ## What it cannot do
 
-- **Use Live's window on a Mac.** The eight tools under [Live's own window](#lives-own-window-windows-only), and stems and grooves in `convert`, say so there; everything else does not need it. Save with Cmd+S yourself.
-- See inside a plug-in's own window. It can turn the knobs that the plug-in shows to Live.
-- Draw fades on clips. `add_clip` with `part` softens the ends of what it cuts, and volume can be automated.
-- Map MIDI controllers and keys.
+- **Use Live's window on a Mac.** The nine tools under [Live's own window](#lives-own-window-windows-only), fades, reversing clips, time signature changes, and stems and grooves in `convert`, say so there; everything else does not need it. Save with Cmd+S yourself.
+- Read the names of things inside a plug-in's own window. It can turn the knobs that the plug-in shows to Live; the rest it has to do by looking at the picture and clicking.
 - Write automation on the main track, on returns and on groups at once: Live has to play that part, silently. Normal tracks take a moment.
 - Line up recordings of the main output or of return tracks to the sample with `listen`. They start later by Live's latency, for example when a track has a negative delay or a plug-in looks ahead. Normal tracks are recorded exactly in place, and `export` does not have this problem.
 - Work while Live shows a notice that has to be clicked away. The error says so, and on Windows it says what the notice is; `press` can answer it.
@@ -178,7 +177,7 @@ assistant  <-- MCP over stdin/stdout -->  liveset-mcp (Rust)  <-- JSON lines, 12
 
 Live only loads control surface scripts written in Python. That part is about 800 lines: it finds objects by path, reads, sets and calls them, and does what has to happen on Live's own clock, like recording automation. Everything else is in Rust: finding things by name, turning "-6 dB" into a knob position, recording, measuring.
 
-For Live's window the program uses Windows' accessibility service, the one screen readers use, and sends menu commands to Live directly.
+For Live's window the program uses Windows' accessibility service, the one screen readers use, and sends menu commands, clicks and keys to Live's window directly.
 
 The script runs on Live's own thread about ten times a second, where Live's objects may be touched, and stays in a conversation for a few milliseconds so that a series of questions does not wait for the next turn.
 
@@ -190,7 +189,7 @@ python -I tests/test_bridge.py    # the script, with stand-ins for Live's module
 python -I tests/with_live.py target/release/liveset-mcp   # every tool in a real Live, in a new empty set
 ```
 
-The last one takes about three minutes. Add `sound`, `editing`, `making` or `window` to run one part; each needs a new, empty set.
+The last one takes about four minutes. Add `sound`, `editing`, `making`, `window`, `hands` or `panels` to run one part; each needs a new, empty set.
 
 After changing `bridge/__init__.py`, run `liveset-mcp install` and restart Live.
 

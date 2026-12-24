@@ -24,7 +24,7 @@ import time
 import Live
 from _Framework.ControlSurface import ControlSurface
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_LINE = 32 * 1024 * 1024
 MAX_CLIENTS = 4
 TICK_BUDGET = 0.060  # seconds of Live's main thread one tick may use for follow-up requests
@@ -464,28 +464,52 @@ class LivesetMCP(ControlSurface):
 
     def _op_cues(self, o):
         """Adds and removes locators: add = [[beat, name], ...], remove = [beat, ...]. Live only does this at the play
-        position and follows it with a delay, so this is a job."""
+        position and follows it with a delay, so this is a job. Between two lines of its grid Live takes the nearest
+        line, where it may even delete the locator that is there. So the outcome is checked and, if wrong, undone."""
         song = self.song()
         if song.is_playing:
             raise Refused("Live is playing; stop it first")
         todo = [(float(b), None) for b in o.get("remove", [])] + [(float(b), n) for b, n in o.get("add", [])]
-        was, turn = song.current_song_time, [0]
-        there = lambda beat: next((c for c in song.cue_points if abs(c.time - beat) < 0.001), None)
+        was = song.current_song_time
+        now = lambda: {round(c.time, 3): c.name for c in song.cue_points}
+
+        def work():
+            """Yields how many seconds to wait before it goes on."""
+            for beat, name in todo:
+                place, before = round(beat, 3), now()
+                wanted = dict(before)
+                if name is None:
+                    wanted.pop(place, None)
+                else:
+                    wanted[place] = name
+                for patience in (0.15, 0.6):
+                    if set(now()) == set(wanted):
+                        break
+                    song.current_song_time = beat
+                    yield patience
+                    song.set_or_delete_cue()
+                    yield 0.1
+                    if set(now()) != set(wanted):
+                        song.set_or_delete_cue()  # it hit another place; the same again takes that back
+                        yield 0.1
+                right = set(now()) == set(wanted)
+                names = wanted if right else before
+                for c in song.cue_points:
+                    called = names.get(round(c.time, 3), c.name)
+                    if c.name != called:
+                        c.name = called
+                if not right:
+                    raise Refused("Live only takes locators on the lines of its grid, and beat %s is between two. Nothing was changed there" % beat)
+
+        going, due = work(), [0.0]
 
         def step():
-            i, part = divmod(turn[0], 3)
-            turn[0] += 1
-            if i == len(todo):
+            if time.time() < due[0]:
+                return True
+            wait = next(going, None)
+            if wait is None:
                 return False
-            beat, name = todo[i]
-            if part == 0:
-                song.current_song_time = beat
-            elif part == 1 and (there(beat) is None) == (name is not None):
-                song.set_or_delete_cue()
-            elif part == 2 and name is not None:
-                if there(beat) is None:
-                    raise Refused("Live did not add a section at beat %s" % beat)
-                there(beat).name = name
+            due[0] = time.time() + wait
 
         def end():
             song.current_song_time = was

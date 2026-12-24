@@ -1,6 +1,6 @@
 """Tries every tool in a real, running Live: python -I tests/with_live.py path/to/liveset-mcp [part ...]
 
-The parts are sound, editing, making and (Windows) window; all of them if none is named. Only works in a new, never saved
+The parts are sound, editing, making and (Windows) window, hands and panels; all of them if none is named. Only works in a new, never saved
 set, so that nobody's song is used for testing. It is silent.
 """
 import json
@@ -14,7 +14,7 @@ import time
 import wave
 
 PROGRAM = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else "liveset-mcp"
-PARTS = sys.argv[2:] or ["sound", "editing", "making"] + ["window"] * (sys.platform == "win32")
+PARTS = sys.argv[2:] or ["sound", "editing", "making"] + ["window", "hands", "panels"] * (sys.platform == "win32")
 
 
 def run(tool, **args):
@@ -179,6 +179,18 @@ def editing():
     got = do("edit_clip", track="E Synth", clip="Verse", name="Chorus", color="#0000ff", loop=[8, 12], looping=True, signature="3/4", key="F#", scale="Minor")
     assert (got["name"], got["loop"], got["signature"], got["scale"]) == ("Chorus", [8.0, 12.0], "3/4", "F# Minor"), got
     do("edit_clip", track="E Synth", clip="Chorus", loop=[0, 8])
+    song = os.path.join(folder, "song.mid")
+    with open(song, "wb") as f:  # C3 for a beat, E3 for five beats on a second track
+        one, two = b"\0\xff\x03\x04Lead\0\x90\x3c\x64\x60\x3c\0\0\xff\x2f\0", b"\0\x91\x40\x50\x83\x60\x40\0\0\xff\x2f\0"
+        f.write(b"MThd\0\0\0\x06\0\x01\0\x02\0\x60" + b"".join(b"MTrk" + struct.pack(">I", len(t)) + t for t in (one, two)))
+    got = do("add_clip", track="E Synth", slot=5, file=song)
+    assert (got["name"], got["length"], got["notes"]) == ("song", 8.0, 2), got
+    assert do("add_clip", track="E Synth", slot=6, file=song, midi_track=1)["name"] == "Lead"
+    assert do("read_notes", track="E Synth", clip="slot 6")["notes"] == [["C3", 0.0, 1.0, 100.0]]
+    assert "2 tracks" in refused("add_clip", track="E Synth", slot=7, file=song, midi_track=3)
+    for i in (5, 6):
+        do("delete_clip", track="E Synth", clip="slot %d" % i)
+
     clips = lambda t="E Synth": [c[1:] for c in do("arrange_clip", track=t, clip=1, copy_to=[])["clips"]]
     do("arrange_clip", track="E Synth", clip=1, split_at=[10, 12])
     assert clips() == [[8.0, 10.0], [10.0, 12.0], [12.0, 16.0]], clips()
@@ -464,9 +476,136 @@ def window():
     assert do("open_set")["opened"]["file_path"] == ""
 
 
+def hands():
+    """What only works with the mouse and the keys, all of it sent to Live's window alone."""
+    empty_set()
+    for t in ("H One", "H Two"):
+        do("add_track", kind="audio", name=t)
+        do("add_clip", track=t, at=16, file=tone)
+    spans = lambda t: [c[1:] for c in do("arrange_clip", track=t, clip=1, copy_to=[])["clips"]]
+    marks = lambda: [(m["name"], m["beat"]) for m in do("sections")["sections"]]
+
+    # sections, also between the lines of Live's grid
+    do("transport", at=6)
+    time.sleep(0.3)
+    place = ["loop_start", "loop_length", "current_song_time", "start_time"]
+    before = do("look", path="song", fields=place)
+    mine = [("Fifty", 50.0), ("Half", 50.5), ("Odd", 57.3)]
+    do("sections", add=[{"beat": b, "name": n} for n, b in mine])
+    assert marks() == mine, marks()
+
+    # an exact stretch of one track, or of all of them
+    do("menu", command="Consolidate", track="H Two", **{"from": 17, "to": 19.5})
+    assert spans("H Two") == [[16.0, 17.0], [17.0, 19.5], [19.5, 32.0]] and spans("H One") == [[16.0, 32.0]], spans("H Two")
+    do("menu", command="Split", **{"from": 24, "to": 26})
+    assert spans("H One") == [[16.0, 24.0], [24.0, 26.0], [26.0, 32.0]], spans("H One")
+
+    # fades
+    do("arrange_clip", track="H One", clip=1, fade_in=2.3)
+    do("arrange_clip", track="H One", clip=3, fade_out=4)
+    do("arrange_clip", track="H One", clip=1, crossfade=1.5)
+    heard = do("listen", tracks=["H One"], **{"from": 15}, beats=18, folder=folder)["tracks"]["H One"]["file"]
+    peak = lambda at: do("measure", file=heard, **{"from": (at - 15) / 2, "to": (at - 14.5) / 2}).get("true peak dB", -99)
+    peaks = [peak(at) for at in (15.4, 16, 31.5)] + [abs(peak(at) + 12) for at in (18.5, 20, 23.75, 25, 27.4)]
+    assert peaks[0] < -40 and peaks[1] < -16 and peaks[2] < -24 and max(peaks[3:]) < 0.3, peaks
+    assert refused("arrange_clip", track="H One", clip=1, fade_in=20)
+    assert marks() == mine, marks()  # nothing of ours is left, and nothing of theirs is gone
+    assert do("look", path="song", fields=place) == before, before  # playing starts where it did
+
+    # another time signature in the middle of the song; `listen` still hits its place
+    do("song", signature="7/8", signature_from=80)
+    do("add_clip", track="H One", at=90, file=tone, part=[0, 1])
+    heard = do("listen", tracks=["H One"], **{"from": 89}, beats=4, folder=folder)["tracks"]["H One"]["file"]
+    parts = [do("measure", file=heard, **{"from": a, "to": b}) for a, b in ((0, 0.49), (0.5, 0.55), (1.45, 1.5), (1.51, 2))]
+    assert [bool(p.get("silent")) for p in parts] == [True, False, False, True], parts
+    bars = []
+    for at in (70, 90):
+        do("transport", at=at)
+        time.sleep(0.3)
+        bars.append(do("overview")["beats per bar"])
+    assert bars == [4.0, 3.5], bars
+    do("transport", at=0)
+
+    # tracks in a group, further down than the window shows
+    for i in range(8):
+        do("add_track", kind="midi", name="H Fill %d" % i)
+    for t in ("H Low", "H Lower"):
+        do("add_track", kind="audio", name=t)
+        do("add_clip", track=t, at=0, file=tone)
+    do("arrange_tracks", tracks=["H Low", "H Lower"], new_group="H Group")
+    do("menu", command="Split", track="H Lower", **{"from": 4, "to": 6})
+    assert spans("H Lower") == [[0.0, 4.0], [4.0, 6.0], [6.0, 16.0]] and spans("H Low") == [[0.0, 16.0]], spans("H Lower")
+    do("map_control", track="H Low", control="Solo/Cue", key="Z")
+    assert "H Low" in str(do("map_control")["keys"])
+    do("edit_track", track="H Group", folded=True)
+    assert "folded group" in refused("arrange_clip", track="H Lower", clip=1, fade_in=1)
+
+    # what cannot work says why
+    assert "which signature" in refused("song", signature_from=8)
+
+
+def panels():
+    """Keys for controls, context menus, and the panels of devices and clips."""
+    empty_set()
+    for t in ("H One", "H Two"):
+        do("add_track", kind="audio", name=t)
+    do("add_track", kind="midi", name="H Synth")
+    do("add_device", track="H Synth", name="Drift")
+    keys = lambda: [k[:1] + k[2:3] for k in do("map_control")["keys"]]
+    do("map_control", track="H Two", control="Solo/Cue", key="Q")
+    do("map_control", track="H Synth", device="Drift", control="Low-Pass Frequency", key="W")
+    assert keys() == [["q", "Solo/Cue"], ["w", "Low-Pass Frequency"]], keys()
+    do("press", steps=[{"name": "Track Headers", "at": [-30, 200], "mouse": "left"}, {"keys": "Q"}])
+    assert do("look", path="song", fields=["tracks[].solo"])["tracks[].solo"].count(True) == 1
+    do("press", steps=[{"keys": "Q"}])
+    do("map_control", remove="q")
+    do("map_control", remove="w")
+    assert keys() == [] and "no MIDI" in refused("map_control", track="H Two", control="Solo/Cue", wait_for_midi=1)
+
+    # context menus, typing, a macro
+    do("press", steps=[{"name": "H Two", "nth": 1, "mouse": "right"}, {"name": "Rename"}, {"text": "H Zwei"}, {"keys": "Enter"}])
+    assert "H Zwei" in names(), names()
+    do("press", steps=[{"name": "H One", "nth": 1, "mouse": "right"}])
+    assert "Freeze Track" in run("screen")[0]
+    do("press", steps=[{"keys": "Escape"}])
+    do("show", track="H Synth", device="Drift")
+    do("menu", command="Edit > Group")
+    do("show", track="H Synth", device="Instrument Rack > Drift > Drift")
+    time.sleep(0.5)
+    do("press", steps=[{"name": "Low-Pass Frequency", "inside": "Drift", "mouse": "right"}, {"name": "Map to Macro 1"}])
+    knob = do("knobs", track="H Synth", device="Instrument Rack")["knobs"][1]
+    assert knob["name"] != "Macro 1", knob
+
+    # the panels of a clip: launch settings, and Live's own generators of notes
+    do("add_clip", track="H Synth", slot=1, length=4, name="Riff")
+    n = names().index("H Synth")
+    do("change", changes=[{"path": "song/view", "field": "detail_clip", "value": {"path": "song/tracks/%d/clip_slots/0/clip" % n}}])
+    do("menu", command="Clip View")
+    time.sleep(0.5)
+    do("press", steps=[{"name": "Launch Properties"}, {"name": "Launch Mode", "inside": "Clip Detail", "value": "Gate"}])
+    assert do("look", path="song/tracks/%d/clip_slots/0/clip" % n, fields=["launch_mode"])["launch_mode"] == 1
+    do("press", steps=[{"name": "MIDI Generative Tools"}, {"name": "Density", "inside": "Clip Detail", "value": "5"}, {"name": "Apply", "inside": "Clip Detail"}])
+    assert len(do("read_notes", track="H Synth", clip="slot 1")["notes"]) >= 5
+    do("edit_clip", track="H Synth", clip="slot 1", groove="")  # finds its menu although another tab is open
+
+    do("write_notes", track="H Synth", clip="slot 1", notes=[{"pitch": "C3", "start": 0, "length": 1}], replace=[0, 4])
+    do("edit_clip", track="H Synth", clip="slot 1", reverse=True)
+    assert do("read_notes", track="H Synth", clip="slot 1")["notes"][0][:2] == ["C3", 3.0]
+    do("add_clip", track="H One", at=0, file=tone, name="Tone")
+    sound = lambda: do("track", track="H One")["clips"][0]["file"]
+    do("edit_clip", track="H One", clip="Tone", reverse=True)
+    assert sound() == "tone R.wav", sound()
+    do("edit_clip", track="H One", clip="Tone", reverse=True)
+    assert sound() == "tone.wav", sound()
+
+    # what cannot work says why
+    assert "no \"Nothing\"" in refused("press", steps=[{"name": "Nothing", "mouse": "left"}])
+    assert "key" in refused("press", steps=[{"keys": "Hyper+Q"}])
+
+
 for part in PARTS:
     began = time.time()
-    {"sound": sound, "editing": editing, "making": making, "window": window}[part]()
+    {"sound": sound, "editing": editing, "making": making, "window": window, "hands": hands, "panels": panels}[part]()
     print("%s: fine (%d s)" % (part, time.time() - began))
 listed = {line.split()[0] for line in subprocess.run([PROGRAM, "tools"], capture_output=True, text=True, encoding="utf-8").stdout.splitlines()}
 with open(__file__, encoding="utf-8") as f:

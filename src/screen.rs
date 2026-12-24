@@ -2,28 +2,33 @@
 //!
 //! Live does not let scripts save, export, freeze or consolidate. But everything on its screen has a
 //! name for screen readers, and its menu bar is a real Windows menu. Both can be used while Live stays
-//! in the background: no mouse, no keyboard, no coordinates.
+//! in the background. For the rest, like context menus, selections and the windows of plug-ins, Live's windows
+//! get the messages a mouse and a keyboard would cause. The person's own mouse and keyboard are never touched.
 
 use crate::places::Which;
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetDIBits, ReleaseDC, SelectObject,
+    GetDIBits, ReleaseDC, ScreenToClient, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, PWSTR};
 
 const LIVE: &str = "Ableton Live Window Class";
+/// Pictures are not wider than this, and places are counted in the pixels of the picture.
+const WIDEST: u32 = 1568;
 /// More than this on one screen is a mistake in the question, not an answer.
 const MOST: usize = 20_000;
 
@@ -40,6 +45,18 @@ pub struct Window {
     pub main: bool,
     pub width: i32,
     pub height: i32,
+    left: i32,
+    top: i32,
+}
+
+/// Somewhere on the whole screen, in its own pixels.
+pub type Spot = (i32, i32);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +80,10 @@ pub struct Item {
     pub on: Option<bool>,
     pub selected: bool,
     pub open: Option<bool>,
+    /// Left, top, right and bottom on the whole screen.
+    place: (i32, i32, i32, i32),
+    /// Scrolled or folded away.
+    pub hidden: bool,
     element: IUIAutomationElement,
 }
 
@@ -126,11 +147,12 @@ fn class(h: HWND) -> String {
     words(|b| unsafe { GetClassNameW(h, b) })
 }
 
-fn size(h: HWND) -> Option<(i32, i32)> {
+/// Left, top, width and height.
+fn size(h: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT::default();
     // SAFETY: plain query with a valid out pointer.
     unsafe { GetWindowRect(h, &raw mut r) }.ok()?;
-    Some((r.right - r.left, r.bottom - r.top))
+    Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
 }
 
 fn enabled(h: HWND) -> bool {
@@ -160,7 +182,7 @@ impl Screen {
             _ => bail!("more than one Live is open; close one, or choose LivesetMCP as a Control Surface in the one to use"),
         };
         // While Live starts there is no window with a menu yet, only a picture and maybe a question.
-        let area = |h: &HWND| size(*h).map_or(0, |(w, h)| w * h);
+        let area = |h: &HWND| size(*h).map_or(0, |(_, _, w, h)| w * h);
         let main = all
             .into_iter()
             .filter(|h| owner(*h) == process)
@@ -185,13 +207,15 @@ impl Screen {
             .into_iter()
             .filter(|h| owner(*h) == self.process)
             .filter_map(|h| {
-                let (width, height) = size(h)?;
+                let (left, top, width, height) = size(h)?;
                 (width > 20 && height > 20).then(|| Window {
                     handle: h,
                     title: title(h),
                     main: h == self.main,
                     width,
                     height,
+                    left,
+                    top,
                 })
             })
             .collect();
@@ -462,6 +486,204 @@ impl Screen {
         Ok(())
     }
 
+    /// The window inside a window that is at this spot: plug-ins draw into one of their own.
+    fn below(window: &Window, spot: Spot) -> HWND {
+        let mut h = window.handle;
+        loop {
+            // SAFETY: only questions about windows; if one is gone they say so.
+            let inner = unsafe { ChildWindowFromPointEx(h, inside(h, spot), CWP_SKIPINVISIBLE | CWP_SKIPDISABLED) };
+            if inner.is_invalid() || inner == h {
+                return h;
+            }
+            h = inner;
+        }
+    }
+
+    /// Does something while keys like Shift count as held down, for Live only.
+    fn holding<T>(&self, window: &Window, hold: &[VIRTUAL_KEY], work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if hold.is_empty() {
+            return work();
+        }
+        // SAFETY: two threads share their key state for a moment; everything is undone below.
+        unsafe {
+            let (us, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(window.handle, None));
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE); // gives this thread a key state
+            AttachThreadInput(us, them, true)
+                .ok()
+                .context("Live does not take keys right now")?;
+            let mut keys = [0u8; 256];
+            let done = GetKeyboardState(&mut keys)
+                .and_then(|()| {
+                    let mut held = keys;
+                    hold.iter().for_each(|k| held[k.0 as usize] = 0x80);
+                    SetKeyboardState(&held)
+                })
+                .map_err(Into::into)
+                .and_then(|()| work());
+            sleep(Duration::from_millis(60));
+            self.settle(Duration::from_secs(4));
+            hold.iter().for_each(|k| keys[k.0 as usize] = 0);
+            let _ = SetKeyboardState(&keys);
+            let _ = AttachThreadInput(us, them, false);
+            done
+        }
+    }
+
+    /// Waits while the person is clicking or typing in Live: two at once in the same window go wrong for both.
+    pub fn wait_for_person(&self) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let mut last = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            // SAFETY: plain queries; no window in front has no owner.
+            let (front, idle) = unsafe {
+                let known = GetLastInputInfo(&raw mut last).as_bool();
+                let idle = known.then(|| GetTickCount().wrapping_sub(last.dwTime));
+                (owner(GetForegroundWindow()), idle)
+            };
+            if front != self.process || idle.is_none_or(|ms| ms > 1500) {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(25) {
+                bail!("somebody is working in Live's window right now; try again when they pause");
+            }
+            sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// A click, or with `to` a drag.
+    pub fn mouse(&self, window: &Window, from: Spot, to: Option<Spot>, click: Click, hold: &str) -> Result<()> {
+        let held = chord(hold)?;
+        let to_window = Self::below(window, from);
+        let mut buttons = held.iter().fold(0, |b, k| {
+            b | match *k {
+                VK_SHIFT => 4,
+                VK_CONTROL => 8,
+                _ => 0,
+            }
+        });
+        let send = |message: u32, buttons: usize, at: Spot| -> Result<()> {
+            let p = inside(to_window, at);
+            // SAFETY: a message to a window of Live's; it gets what a mouse would send.
+            unsafe { PostMessageW(Some(to_window), message, WPARAM(buttons), pair(p.x, p.y)) }
+                .context("the window did not take the click")?;
+            sleep(Duration::from_millis(15));
+            Ok(())
+        };
+        let (down, up, button) = match click {
+            Click::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
+            _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
+        };
+        self.holding(window, &held, || {
+            send(WM_MOUSEMOVE, buttons, from)?;
+            sleep(Duration::from_millis(40));
+            send(down, buttons | button, from)?;
+            sleep(Duration::from_millis(40));
+            if let Some(to) = to {
+                buttons |= button;
+                for n in 1..=12 {
+                    send(
+                        WM_MOUSEMOVE,
+                        buttons,
+                        (from.0 + (to.0 - from.0) * n / 12, from.1 + (to.1 - from.1) * n / 12),
+                    )?;
+                }
+                buttons &= !button;
+            }
+            send(up, buttons, to.unwrap_or(from))?;
+            if click == Click::Double {
+                send(WM_LBUTTONDBLCLK, buttons | button, from)?;
+                send(up, buttons, from)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Turns the wheel: notches up, or down if negative.
+    pub fn wheel(&self, window: &Window, at: Spot, notches: i32, hold: &str) -> Result<()> {
+        let to = Self::below(window, at);
+        self.holding(window, &chord(hold)?, || {
+            for _ in 0..notches.abs().min(100) {
+                let turn = (120 * notches.signum()) as u32 as usize & 0xffff;
+                // SAFETY: as in `mouse`.
+                unsafe { PostMessageW(Some(to), WM_MOUSEWHEEL, WPARAM(turn << 16), pair(at.0, at.1)) }?;
+                sleep(Duration::from_millis(15));
+            }
+            Ok(())
+        })
+    }
+
+    /// Presses keys one after the other: "Right Right Shift+Left Escape".
+    pub fn keys(&self, window: &Window, keys: &str) -> Result<()> {
+        let all = keys.split_whitespace().map(chord).collect::<Result<Vec<_>>>()?;
+        all.into_iter().try_for_each(|c| self.strike(window, c))
+    }
+
+    /// Types a text with the keys that make it on this person's keyboard.
+    pub fn type_text(&self, window: &Window, text: &str) -> Result<()> {
+        for c in text.chars() {
+            // SAFETY: only a question about the keyboard.
+            let k = u16::try_from(u32::from(c)).map_or(-1, |c| unsafe { VkKeyScanW(c) }) as u16;
+            if k == u16::MAX {
+                bail!("this keyboard has no key for {c:?}");
+            }
+            let mut chord: Vec<VIRTUAL_KEY> = vec![];
+            for (bit, key) in [(1, VK_SHIFT), (2, VK_CONTROL), (4, VK_MENU)] {
+                if (k >> 8) & bit != 0 {
+                    chord.push(key);
+                }
+            }
+            chord.push(VIRTUAL_KEY(k & 0xff));
+            self.strike(window, chord)?;
+        }
+        Ok(())
+    }
+
+    /// One key, the last of these, while the others are held.
+    fn strike(&self, window: &Window, mut chord: Vec<VIRTUAL_KEY>) -> Result<()> {
+        // SAFETY: only a question; a field in a plug-in's window has the keyboard itself.
+        let to = unsafe {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let known = GetGUIThreadInfo(GetWindowThreadProcessId(window.handle, None), &mut info).is_ok();
+            if known && IsChild(window.handle, info.hwndFocus).as_bool() {
+                info.hwndFocus
+            } else {
+                window.handle
+            }
+        };
+        let key = chord.pop().context("which key?")?;
+        let alt = chord.contains(&VK_MENU) && !chord.contains(&VK_CONTROL);
+        let (down, up) = if alt {
+            (WM_SYSKEYDOWN, WM_SYSKEYUP)
+        } else {
+            (WM_KEYDOWN, WM_KEYUP)
+        };
+        let extended = [
+            VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_DELETE, VK_INSERT,
+        ]
+        .contains(&key);
+        self.holding(window, &chord, || {
+            // SAFETY: as in `mouse`.
+            unsafe {
+                let scan = MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC);
+                let more = (scan << 16) | (u32::from(extended) << 24) | (u32::from(alt) << 29) | 1;
+                PostMessageW(Some(to), down, WPARAM(key.0.into()), LPARAM(more as i32 as isize))?;
+                sleep(Duration::from_millis(20));
+                // The key may have closed that window, then nobody misses this.
+                let _ = PostMessageW(Some(to), up, WPARAM(key.0.into()), LPARAM((more | 0xC000_0000) as i32 as isize));
+            }
+            Ok(())
+        })?;
+        sleep(Duration::from_millis(20));
+        self.settle(Duration::from_secs(4));
+        Ok(())
+    }
+
     /// What is on a window, as a screen reader would find it.
     pub fn items(&self, window: &Window) -> Result<Vec<Item>> {
         // SAFETY: COM calls on interfaces that live as long as `self`.
@@ -472,6 +694,8 @@ impl Screen {
                 UIA_AutomationIdPropertyId,
                 UIA_ControlTypePropertyId,
                 UIA_IsEnabledPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
                 UIA_ValueValuePropertyId,
                 UIA_ToggleToggleStatePropertyId,
                 UIA_SelectionItemIsSelectedPropertyId,
@@ -494,7 +718,7 @@ impl Screen {
     }
 
     /// A PNG of a window, also when others cover it.
-    pub fn picture(&self, window: &Window, widest: u32) -> Result<(Vec<u8>, u32, u32)> {
+    pub fn picture(&self, window: &Window) -> Result<(Vec<u8>, u32, u32)> {
         let (w, h) = (window.width, window.height);
         let mut pixels = vec![0u8; (w * h * 4) as usize];
         // SAFETY: every object made here is released below; the buffer has exactly w * h * 4 bytes.
@@ -538,7 +762,7 @@ impl Screen {
             bail!("Windows gave no picture of that window (is it minimised?)");
         }
         let (w, h) = (w as u32, h as u32);
-        let (rgb, w, h) = shrink(&pixels, w, h, widest);
+        let (rgb, w, h) = shrink(&pixels, w, h, WIDEST);
         let mut png = vec![];
         let mut e = png::Encoder::new(&mut png, w, h);
         e.set_color(png::ColorType::Rgb);
@@ -548,6 +772,55 @@ impl Screen {
         out.finish()?;
         Ok((png, w, h))
     }
+}
+
+/// A spot on the screen as this window counts it.
+fn inside(h: HWND, spot: Spot) -> POINT {
+    let mut p = POINT { x: spot.0, y: spot.1 };
+    // SAFETY: only arithmetic with the place of a window.
+    let _ = unsafe { ScreenToClient(h, &mut p) };
+    p
+}
+
+fn pair(x: i32, y: i32) -> LPARAM {
+    LPARAM((((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as i32 as isize)
+}
+
+/// "Ctrl+Shift+Left" as keys, the one that is pressed last.
+fn chord(text: &str) -> Result<Vec<VIRTUAL_KEY>> {
+    let one = |name: &str| -> Result<VIRTUAL_KEY> {
+        let low = name.to_lowercase();
+        Ok(match low.as_str() {
+            "ctrl" | "control" => VK_CONTROL,
+            "shift" => VK_SHIFT,
+            "alt" => VK_MENU,
+            "left" => VK_LEFT,
+            "right" => VK_RIGHT,
+            "up" => VK_UP,
+            "down" => VK_DOWN,
+            "enter" | "return" => VK_RETURN,
+            "escape" | "esc" => VK_ESCAPE,
+            "tab" => VK_TAB,
+            "space" => VK_SPACE,
+            "delete" | "del" => VK_DELETE,
+            "backspace" => VK_BACK,
+            "home" => VK_HOME,
+            "end" => VK_END,
+            "pageup" => VK_PRIOR,
+            "pagedown" => VK_NEXT,
+            "insert" => VK_INSERT,
+            "plus" => VK_OEM_PLUS,
+            "minus" | "-" => VK_OEM_MINUS,
+            "comma" | "," => VK_OEM_COMMA,
+            "period" | "." => VK_OEM_PERIOD,
+            _ => match (low.as_bytes(), low.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())) {
+                ([c @ (b'a'..=b'z' | b'0'..=b'9')], _) => VIRTUAL_KEY(u16::from(c.to_ascii_uppercase())),
+                (_, Some(n @ 1..=12)) => VIRTUAL_KEY(VK_F1.0 + n - 1),
+                _ => bail!("there is no key {name:?}; like: Q, 1, F9, Left, Enter, Escape, Space, Delete, Ctrl+Shift+Left"),
+            },
+        })
+    };
+    text.split('+').map(str::trim).filter(|k| !k.is_empty()).map(one).collect()
 }
 
 /// Blue-green-red-x to red-green-blue, made smaller by averaging when it is wider than asked.
@@ -649,6 +922,10 @@ unsafe fn walk(e: &IUIAutomationElement, depth: usize, out: &mut Vec<Item>) {
                 .flatten()
                 .filter(|s| *s != ExpandCollapseState_LeafNode.0)
                 .map(|s| s == ExpandCollapseState_Expanded.0),
+            place: e
+                .CachedBoundingRectangle()
+                .map_or((0, 0, 0, 0), |r| (r.left, r.top, r.right, r.bottom)),
+            hidden: truth(UIA_IsOffscreenPropertyId),
             element: e.clone(),
         });
         if let Ok(kids) = e.GetCachedChildren() {
@@ -730,18 +1007,68 @@ pub fn find<'a>(items: &'a [Item], name: &str, inside: Option<&str>, nth: usize,
     )
 }
 
-/// An item with everything below it.
+/// An item with everything below it. A track's title and its controls have the same name; the one with more in it is meant.
 pub fn below<'a>(items: &'a [Item], name: &str) -> Result<&'a [Item]> {
+    let part = |start: usize| {
+        let depth = items[start].depth;
+        let more = items[start + 1..].iter().take_while(|i| i.depth > depth).count();
+        &items[start..=start + more]
+    };
     let top = find(items, name, None, 1, &[])?;
-    let start = items.iter().position(|i| std::ptr::eq(i, top)).unwrap_or(0);
-    let end = items[start + 1..]
-        .iter()
-        .position(|i| i.depth <= top.depth)
-        .map_or(items.len(), |n| start + 1 + n);
-    Ok(&items[start..end])
+    let twins = (0..items.len()).filter(|i| items[*i].name == top.name).map(part);
+    let first = items.iter().position(|i| std::ptr::eq(i, top)).unwrap_or(0);
+    Ok(twins
+        .max_by_key(|t| (t.len(), std::cmp::Reverse(t[0].depth)))
+        .unwrap_or(part(first)))
+}
+
+impl Window {
+    /// Where a place in the picture of this window is on the screen.
+    pub fn spot(&self, [x, y]: [i32; 2]) -> Result<Spot> {
+        let k = self.scale();
+        let (dx, dy) = ((f64::from(x) / k).round() as i32, (f64::from(y) / k).round() as i32);
+        if !(0..self.width).contains(&dx) || !(0..self.height).contains(&dy) {
+            bail!(
+                "[{x}, {y}] is not on the window; its picture is {} x {}",
+                (f64::from(self.width) * k) as i32,
+                (f64::from(self.height) * k) as i32
+            );
+        }
+        Ok((self.left + dx, self.top + dy))
+    }
+
+    fn scale(&self) -> f64 {
+        (f64::from(WIDEST) / f64::from(self.width)).min(1.0)
+    }
+
+    /// Left, top, width and height of something in the picture of this window.
+    pub fn place(&self, i: &Item) -> [i32; 4] {
+        let k = self.scale();
+        let (l, t, r, b) = i.place;
+        [l - self.left, t - self.top, r - l, b - t].map(|n| (f64::from(n) * k).round() as i32)
+    }
 }
 
 impl Item {
+    /// The middle of what can be seen of it.
+    pub fn middle(&self, w: &Window) -> Result<Spot> {
+        let (l, t, r, b) = self.corners(w)?;
+        Ok(((l + r) / 2, (t + b) / 2))
+    }
+
+    /// Left, top, right and bottom on the screen, as far as it is on the window.
+    pub fn corners(&self, w: &Window) -> Result<(i32, i32, i32, i32)> {
+        let (l, t, r, b) = self.place;
+        let (l, t, r, b) = (l.max(w.left), t.max(w.top), r.min(w.left + w.width), b.min(w.top + w.height));
+        if self.hidden || r - l < 2 || b - t < 2 {
+            bail!(
+                "{:?} cannot be seen right now; scroll or open the part of the window it is in",
+                self.name
+            );
+        }
+        Ok((l, t, r, b))
+    }
+
     /// As one line of text.
     pub fn show(&self) -> String {
         let mut s = format!("{} {:?}", self.kind, self.name);
@@ -781,7 +1108,7 @@ impl Item {
             if let Ok(p) = self
                 .element
                 .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                && self.kind == "menu"
+                && (self.kind == "menu" || self.kind == "menu item" && self.open == Some(false))
             {
                 p.Expand().context("Live did not open it")?;
                 return Ok("opened");
@@ -819,6 +1146,18 @@ impl Item {
             if open { p.Expand()? } else { p.Collapse()? }
         }
         Ok(())
+    }
+
+    /// A number of which Live does not say from where to where it goes. Such a one cannot be set, only typed into.
+    pub fn without_range(&self) -> bool {
+        // SAFETY: as in `press`.
+        ["slider", "number"].contains(&self.kind)
+            && unsafe {
+                self.element
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .and_then(|p| Ok(p.CurrentMinimum()?.is_nan() || p.CurrentMaximum()?.is_nan()))
+                    .unwrap_or(false)
+            }
     }
 
     /// Writes into a field, or sets a slider or number.
@@ -859,6 +1198,15 @@ impl Item {
         }
     }
 
+    pub fn bottom(&self) -> i32 {
+        self.place.3
+    }
+
+    /// Its upper edge on the screen, also when it is scrolled away.
+    pub fn top(&self) -> i32 {
+        self.place.1
+    }
+
     pub fn current_value(&self) -> Option<String> {
         // SAFETY: as in `press`.
         unsafe {
@@ -883,6 +1231,30 @@ mod tests {
             checked: false,
             id: 0,
         }
+    }
+
+    #[test]
+    fn keys_are_written_like_on_a_menu() {
+        assert_eq!(chord("Ctrl+Shift+Left").unwrap(), [VK_CONTROL, VK_SHIFT, VK_LEFT]);
+        assert_eq!(chord("q").unwrap(), [VIRTUAL_KEY(u16::from(b'Q'))]);
+        assert_eq!(chord("F11").unwrap(), [VK_F11]);
+        assert_eq!(chord("").unwrap(), []);
+        assert!(chord("Hyper+Q").is_err() && chord("F13").is_err());
+    }
+
+    #[test]
+    fn places_are_counted_in_the_picture() {
+        let w = Window {
+            handle: HWND::default(),
+            title: String::new(),
+            main: true,
+            width: 3136,
+            height: 1000,
+            left: -8,
+            top: 100,
+        };
+        assert_eq!(w.spot([100, 50]).unwrap(), (192, 200), "the picture is half as wide as the window");
+        assert!(w.spot([1568, 0]).is_err() && w.spot([-1, 0]).is_err());
     }
 
     #[test]

@@ -36,9 +36,6 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
     let song = live.fields(
         "song",
         &[
-            "tempo",
-            "signature_numerator",
-            "signature_denominator",
             "current_song_time",
             "start_time",
             "clip_trigger_quantization",
@@ -50,14 +47,18 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
     if song["is_playing"] == true {
         bail!("Live is playing. Stop it first (someone may be listening).");
     }
-    let bar = song["signature_numerator"].as_f64().unwrap_or(4.0) * 4.0 / song["signature_denominator"].as_f64().unwrap_or(4.0);
-    let from = (wish.from / bar).floor() * bar;
+    // The tempo at that place: it may change on the way. Live needs a moment to get there.
+    live.op(set("song", "current_song_time", wish.from))?;
+    sleep(Duration::from_millis(200));
+    let tempo = live.get("song/tempo")?.as_f64().unwrap_or(120.0);
+    // Playing starts a bit earlier: echoes and reverbs fill up, and the recordings have time to start.
+    let start = (wish.from - (1.8 * tempo / 60.0).max(4.0)).max(0.0);
     let volume = live.get(&format!("{MAIN}/value"))?;
     let everyone = tracks(live)?;
     let first = everyone.iter().filter(|t| t.path.starts_with("song/tracks/")).count();
     let mine: Vec<String> = (0..wish.tracks.len()).map(|i| format!("song/tracks/{}", first + i)).collect();
 
-    let result = record(live, wish, &everyone, &mine, first, from, bar);
+    let result = record(live, wish, &everyone, &mine, first, start);
 
     // Put everything back, also when something went wrong on the way.
     let mut back = vec![call("song", "stop_playing", json!([]))];
@@ -79,18 +80,23 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
     let files = result?;
 
     // Live lets go of the files once the tracks are gone.
-    let seconds = wish.beats * 60.0 / song["tempo"].as_f64().unwrap_or(120.0);
-    let one = |track: &Track, file: &Path| -> Result<Value> {
+    let seconds = wish.beats * 60.0 / tempo;
+    let one = |track: &Track, (file, begun): &(PathBuf, f64)| -> Result<Value> {
+        let lead = (wish.from - begun).max(0.0) * 60.0 / tempo;
         let kept = match &wish.folder {
             Some(f) => f.join(format!("{}.wav", safe(&track.name))),
             None => std::env::temp_dir().join(format!("liveset-mcp-{}-{}.wav", std::process::id(), safe(&track.name))),
         };
         take(file, &kept)?;
-        let heard = Sound::read(&kept, 0.0, Some(seconds));
+        let heard = Sound::read(&kept, lead, Some(lead + seconds));
         if wish.folder.is_none() {
             let _ = std::fs::remove_file(&kept);
         }
-        let mut shown = heard?.measure()?.show();
+        let heard = heard?;
+        if wish.folder.is_some() {
+            crate::ears::cut(&kept, lead, lead + seconds)?;
+        }
+        let mut shown = heard.measure()?.show();
         if wish.folder.is_some() {
             shown["file"] = json!(kept);
         }
@@ -99,7 +105,7 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
     // A few at a time: measuring is quick work for several cores, but a long song takes memory.
     let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
     let mut out = Map::new();
-    let all: Vec<(&Track, &PathBuf)> = wish.tracks.iter().zip(&files).collect();
+    let all: Vec<(&Track, &(PathBuf, f64))> = wish.tracks.iter().zip(&files).collect();
     for group in all.chunks(workers) {
         let measured: Vec<Result<Value>> = std::thread::scope(|s| {
             let running: Vec<_> = group.iter().map(|&(t, f)| s.spawn(|| one(t, f))).collect();
@@ -112,10 +118,11 @@ pub fn listen(live: &mut Live, wish: &Wish) -> Result<Value> {
             out.insert(track.name.clone(), m?);
         }
     }
-    Ok(json!({"from beat": from, "beats": wish.beats, "tracks": out}))
+    Ok(json!({"from beat": wish.from, "beats": wish.beats, "tracks": out}))
 }
 
-fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], first: usize, from: f64, bar: f64) -> Result<Vec<PathBuf>> {
+/// Plays from `start` on. Returns the recordings and the beats at which they begin.
+fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], first: usize, start: f64) -> Result<Vec<(PathBuf, f64)>> {
     let add = |(i, path): (usize, &String)| {
         [
             call("song", "create_audio_track", json!([-1])),
@@ -148,15 +155,12 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
     if !wish.audible {
         setup.push(json!({"op": "set", "path": MAIN, "field": "value", "value": 0.0}));
     }
-    let early = from >= bar;
     // continue_playing would go on from where Live last stopped, whatever current_song_time says;
     // start_playing starts exactly at start_time.
-    let start = if early { from - bar } else { 0.0 };
-    // Recording starts exactly on a bar line. Starting one bar early lets echoes and reverbs fill up.
     setup.extend([
         set("song", "loop", false),
         set("song", "back_to_arranger", false),
-        set("song", "clip_trigger_quantization", if early { 4 } else { 0 }),
+        set("song", "clip_trigger_quantization", 0),
         set("song", "start_time", start),
         set("song", "current_song_time", start),
     ]);
@@ -171,7 +175,7 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
     }
     let fire = mine.iter().map(|p| call(format!("{p}/clip_slots/0"), "fire", json!([])));
     let play = call("song", "start_playing", json!([]));
-    if early {
+    if start > 0.0 {
         live.op(play)?;
         sleep(Duration::from_millis(150));
         live.ops(fire.collect())?;
@@ -182,10 +186,40 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
         // Play first: firing a slot while Live is stopped would start it wherever it stopped last.
         live.ops(std::iter::once(play).chain(fire).collect())?;
     }
-    let until = from + wish.beats + 0.5;
-    let begun = live.get("song/current_song_time")?.as_f64().unwrap_or(-1.0);
-    if !(start..from + bar).contains(&begun) {
-        bail!("Live started at beat {begun:.1} instead of {start:.1}, so nothing was measured");
+    let until = wish.from + wish.beats + 0.5;
+    // Where in the song they really begin: how far the song is, less how far they are.
+    let asked = Instant::now();
+    let begun =
+        loop {
+            let mut ops = vec![json!({"op": "get", "path": "song", "fields": ["current_song_time"]})];
+            ops.extend(mine.iter().map(
+                |p| json!({"op": "get", "path": format!("{p}/clip_slots/0"), "fields": ["clip.is_recording", "clip.playing_position"]}),
+            ));
+            let now = live.ops(ops)?;
+            let song = now[0]["current_song_time"].as_f64().context("Live did not say where it is")?;
+            let all: Option<Vec<f64>> = now[1..]
+                .iter()
+                .map(|c| {
+                    c["clip.playing_position"]
+                        .as_f64()
+                        .filter(|p| *p > 0.0 && c["clip.is_recording"] == true)
+                        .map(|p| song - p)
+                })
+                .collect();
+            if let Some(all) = all {
+                break all;
+            }
+            if asked.elapsed() > Duration::from_secs(4) {
+                bail!("Live did not start recording, so nothing was measured");
+            }
+            sleep(Duration::from_millis(30));
+        };
+    // At the very start of a song they may be a hair late.
+    if let Some(b) = begun.iter().find(|b| !(start - 0.01..=wish.from + 0.05).contains(*b)) {
+        bail!(
+            "Live started recording at beat {b:.2} instead of before {:.2}, so nothing was measured",
+            wish.from
+        );
     }
     let (mut last, mut moved) = (f64::MIN, Instant::now());
     loop {
@@ -218,7 +252,7 @@ fn record(live: &mut Live, wish: &Wish, everyone: &[Track], mine: &[String], fir
             })
             .collect();
         match done {
-            Some(files) => return Ok(files),
+            Some(files) => return Ok(files.into_iter().zip(begun).collect()),
             None if start.elapsed() > Duration::from_secs(15) => bail!("Live did not finish the recordings"),
             None => {}
         }

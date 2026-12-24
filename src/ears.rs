@@ -35,6 +35,23 @@ fn round(x: f64) -> Value {
     }
 }
 
+/// Leaves only this part of a WAV file, in the format it has.
+pub fn cut(path: &Path, from: f64, to: f64) -> Result<()> {
+    let all = std::fs::read(path)?;
+    let mut r = hound::WavReader::new(std::io::Cursor::new(&all))?;
+    let spec = r.spec();
+    let at = |t: f64| ((t.max(0.0) * f64::from(spec.sample_rate)) as u32).min(all.len() as u32);
+    let first = at(from).min(r.duration());
+    r.seek(first)?;
+    let want = (at(to) - first) as usize * spec.channels as usize;
+    let mut w = hound::WavWriter::create(path, spec).with_context(|| format!("cannot write {}", path.display()))?;
+    match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().take(want).try_for_each(|s| w.write_sample(s?))?,
+        hound::SampleFormat::Int => r.samples::<i32>().take(want).try_for_each(|s| w.write_sample(s?))?,
+    }
+    Ok(w.finalize()?)
+}
+
 impl Sound {
     /// Reads a sound file, or the part of it from `from` to `to` in seconds.
     pub fn read(path: &Path, from: f64, to: Option<f64>) -> Result<Self> {

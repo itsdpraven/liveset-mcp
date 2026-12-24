@@ -4,6 +4,7 @@ mod ears;
 mod install;
 mod knob;
 mod listen;
+mod midi;
 mod pitch;
 mod places;
 #[cfg(windows)]

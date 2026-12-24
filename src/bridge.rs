@@ -43,17 +43,6 @@ pub fn process() -> Option<u32> {
     serde_json::from_str::<Value>(&text).ok()?["pid"].as_u64()?.try_into().ok()
 }
 
-/// Live switches its window off while a dialog is open, so that nobody changes the set behind it. A script still could,
-/// and Live crashes when, for example, a track disappears that the export window shows.
-#[cfg(windows)]
-fn dialog_open(process: Option<u32>) -> bool {
-    process.is_some_and(crate::screen::dialog_open)
-}
-#[cfg(not(windows))]
-fn dialog_open(_: Option<u32>) -> bool {
-    false
-}
-
 /// The message box Live is showing, if there is one and this system can look.
 fn notice() -> Option<String> {
     #[cfg(windows)]
@@ -66,7 +55,6 @@ pub struct Live {
     out: TcpStream,
     back: BufReader<TcpStream>,
     read_only: bool,
-    process: Option<u32>,
 }
 
 impl Live {
@@ -83,13 +71,7 @@ impl Live {
         out.set_nodelay(true)?;
         out.write_all(format!("{secret}\n").as_bytes())?;
         let back = BufReader::new(out.try_clone()?);
-        let process = s["pid"].as_u64().and_then(|p| p.try_into().ok());
-        Ok(Self {
-            out,
-            back,
-            read_only,
-            process,
-        })
+        Ok(Self { out, back, read_only })
     }
 
     /// Live stops answering while a notice is open or a set loads. A question is answered at once or not
@@ -129,13 +111,6 @@ impl Live {
     fn allowed(&self, op: &Value) -> Result<()> {
         if self.read_only && changes(op) {
             bail!("liveset-mcp was started with --read-only, so it does not change anything in Live");
-        }
-        // Answering a dialog is the one change that needs it to be open.
-        if changes(op) && op["path"] != "app" && dialog_open(self.process) {
-            let what = notice().map(|n| format!(": {n}")).unwrap_or_default();
-            bail!(
-                "a dialog is open in Live{what}. Finish or cancel it first (`screen` shows it, `press` uses it); changes behind it can crash Live"
-            );
         }
         Ok(())
     }
@@ -203,7 +178,6 @@ mod tests {
             out,
             back,
             read_only: false,
-            process: None,
         };
         let start = Instant::now();
         assert!(live.ask(json!({"op": "hello"}), 1).is_err());

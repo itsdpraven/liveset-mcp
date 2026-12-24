@@ -134,6 +134,7 @@ Times are in beats from the start of the song: bar 1 is beat 0, and in 4/4 bar 3
 - Nothing is sent anywhere. Neither part opens a connection to the internet.
 - `liveset-mcp --read-only` refuses everything that would change the set. `listen` needs to add temporary tracks, so it is refused as well.
 - `listen` puts the set back the way it was and only ever deletes tracks it named itself. Live still counts this as changes, so it will ask about saving.
+- Nothing in the set is changed while a dialog is open in Live. A person cannot do that either, and Live can crash from it.
 - `open_set` refuses while the open set has unsaved changes, and `export` does not replace a file unless it is told to.
 - On Windows, `menu`, `screen` and `press` can reach everything in Live's window, its settings included. They look at Live's windows only, not at other programs.
 - An assistant with these tools can delete things in the open set, and save over your file. Ask it for a safety copy first (`save` with `copy`), or work in a copy.

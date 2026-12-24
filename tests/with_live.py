@@ -282,6 +282,7 @@ def window():
     assert "Metronome" in str(run("screen", search="Metronome"))
 
     # behind an open dialog nothing may change: Live can crash when a track disappears that its export window shows
+    do("add_track", kind="midi", name="W First")
     do("menu", command="Export Audio/Video...")
     do("press", steps=[{"name": "Normalize", "on": True}, {"name": "Normalize", "on": False}])
     for tool, args in (("undo", {}), ("add_track", {"kind": "midi", "name": "W No"}), ("transport", {"tempo": 99}), ("menu", {"command": "Edit > Undo"}), ("save", {})):
@@ -310,6 +311,12 @@ def window():
     do("edit_time", action="duplicate", beats=4, **{"from": 0})
     assert span() == [[0.0, 4.0], [4.0, 8.0], [8.0, 20.0]], span()
 
+    do("add_clip", track="W Two", at=600, length=8, name="Far")  # a full song, with little room behind its end
+    before = names()
+    do("edit_time", action="insert", beats=32, **{"from": 100})
+    assert [c[1:] for c in do("arrange_clip", track="W Two", clip="Far", copy_to=[])["clips"]] == [[632.0, 640.0]] and names() == before
+    do("delete_clip", track="W Two", clip="Far")
+
     # freezing, exporting, saving, opening
     do("menu", command="Freeze Track", track="W Two")
     assert do("edit_track", track="W Two").get("frozen")
@@ -327,8 +334,12 @@ def window():
     do("export", file=os.path.join(folder, "each.wav"), beats=4, what="all tracks", sample_rate=48000, as_loop=True, **{"from": 0})
     assert os.path.exists(os.path.join(folder, "each W Tone.wav"))
     assert "each W Tone.wav" in refused("export", file=os.path.join(folder, "each.wav"), beats=4, what="all tracks", **{"from": 0})
+    # a second window, like that of a plug-in, is no dialog
+    do("menu", command="View > Second Window")
+    do("export", file=os.path.join(folder, "second.wav"), beats=4, **{"from": 0})
     copy = do("save", copy=os.path.join(folder, "copy.als"))["saved"]
     assert do("overview")["file"] == ""
+    do("menu", command="View > Second Window")
     first = do("save", as_file=os.path.join(folder, "first.als"))["saved"]
     assert do("overview")["file"] == first
     do("mixer", track="W Tone", rename="W Changed")

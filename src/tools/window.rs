@@ -552,7 +552,10 @@ mod work {
     pub fn edit_time(live: &mut Live, p: &EditTime) -> Result<Value> {
         let s = open()?;
         quiet(&s)?;
-        let old = live.fields("song", &["loop_start", "loop_length", "is_playing", "last_event_time"])?;
+        let old = live.fields(
+            "song",
+            &["loop_start", "loop_length", "is_playing", "last_event_time", "song_length"],
+        )?;
         if old["is_playing"] == true {
             bail!("Live is playing; stop it first");
         }
@@ -560,31 +563,57 @@ mod work {
             call("app/view", "show_view", json!(["Arranger"])),
             call("app/view", "focus_view", json!(["Arranger"])),
         ])?;
+        // For inserting: empty time from behind the end, put in where it is wanted. Live only selects within the song,
+        // so a clip on a track of our own makes it longer for a moment if need be.
+        let behind = (old["last_event_time"].as_f64().unwrap_or(0.0) / 4.0).ceil() * 4.0 + 64.0;
+        let longer = matches!(p.action, TimeAction::Insert) && behind + p.beats >= old["song_length"].as_f64().unwrap_or(0.0);
+        let helper = count(live)?;
+        if longer {
+            live.op(call("song", "create_midi_track", json!([-1])))?;
+            live.op(call(
+                format!("song/tracks/{helper}"),
+                "create_midi_clip",
+                json!([behind + p.beats + 16.0, 4.0]),
+            ))?;
+        }
         let mut select = |from: f64| -> Result<()> {
             loop_at(live, from, p.beats)?;
             s.choose_keys("Ctrl+Shift+L").map(|_| ())
         };
-        let moved = match p.action {
-            TimeAction::Delete => {
-                select(p.from)?;
-                s.choose_keys("Ctrl+Shift+Del")?;
-                -p.beats
-            }
-            TimeAction::Duplicate => {
-                select(p.from)?;
-                s.choose_keys("Ctrl+Shift+D")?;
-                p.beats
-            }
-            TimeAction::Insert => {
-                // Empty time from behind the end, put in where it is wanted.
-                select((old["last_event_time"].as_f64().unwrap_or(0.0) / 4.0).ceil() * 4.0 + 64.0)?;
-                s.choose_keys("Ctrl+Shift+C")?;
-                select(p.from)?;
-                s.choose_keys("Ctrl+Shift+V")?;
-                p.beats
-            }
+        let mut work = || -> Result<f64> {
+            Ok(match p.action {
+                TimeAction::Delete => {
+                    select(p.from)?;
+                    s.choose_keys("Ctrl+Shift+Del")?;
+                    -p.beats
+                }
+                TimeAction::Duplicate => {
+                    select(p.from)?;
+                    s.choose_keys("Ctrl+Shift+D")?;
+                    p.beats
+                }
+                TimeAction::Insert => {
+                    select(behind)?;
+                    s.choose_keys("Ctrl+Shift+C")?;
+                    select(p.from)?;
+                    s.choose_keys("Ctrl+Shift+V")?;
+                    p.beats
+                }
+            })
         };
+        let moved = work();
         s.settle(Duration::from_secs(20));
+        if longer {
+            live.op(call("song", "delete_track", json!([helper])))?;
+        }
+        if moved.is_err() {
+            loop_at(
+                live,
+                old["loop_start"].as_f64().unwrap_or(0.0),
+                old["loop_length"].as_f64().unwrap_or(4.0),
+            )?;
+        }
+        let moved = moved?;
         let start = old["loop_start"].as_f64().unwrap_or(0.0);
         let start = if start >= p.from { (start + moved).max(0.0) } else { start };
         loop_at(live, start, old["loop_length"].as_f64().unwrap_or(4.0))?;

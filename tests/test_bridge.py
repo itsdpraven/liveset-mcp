@@ -68,7 +68,8 @@ SONG = Song()
 framework, control = types.ModuleType("_Framework"), types.ModuleType("_Framework.ControlSurface")
 control.ControlSurface = ControlSurface
 live = types.ModuleType("Live")
-live.Application = types.SimpleNamespace(get_application=lambda: types.SimpleNamespace(get_major_version=lambda: 12, get_minor_version=lambda: 4, get_bugfix_version=lambda: 0))
+APP = types.SimpleNamespace(get_major_version=lambda: 12, get_minor_version=lambda: 4, get_bugfix_version=lambda: 0, open_dialog_count=0, press_current_dialog_button=lambda n: setattr(APP, "open_dialog_count", 0))
+live.Application = types.SimpleNamespace(get_application=lambda: APP)
 sys.modules.update({"Live": live, "_Framework": framework, "_Framework.ControlSurface": control})
 
 folder = tempfile.mkdtemp()
@@ -118,6 +119,14 @@ assert Song.steps == 202
 r = c.ask(ops=[dict(op="set", path="song", field="tempo", value=100.0), dict(op="get", path="song/tracks/5")])
 assert "operation 2 of 2" in r["error"] and "only 2" in r["error"], r
 assert Song.steps == 303, "one undo step for the list, closed although it failed"
+
+APP.open_dialog_count = 1
+for change in (dict(op="set", path="song", field="tempo", value=90.0), dict(op="history", method="undo"), dict(ops=[dict(op="get", path="song/tempo"), dict(op="set", path="song", field="tempo", value=90.0)])):
+    assert "dialog is open" in c.ask(**change)["error"], "nothing changes behind a dialog, Live can crash"
+assert c.ask(op="get", path="song/tempo")["result"] == 100.0 and Song.steps == 303
+assert "error" not in c.ask(op="call", path="app", method="press_current_dialog_button", args=[0]), "but it can be answered"
+assert APP.open_dialog_count == 0
+Song.steps = 303
 
 for bad in (
     dict(op="get", path="song/__class__"), dict(op="get", path="song/tracks/0/_hidden"), dict(op="get", path="os/environ"), dict(op="get", path="song/nothing"),

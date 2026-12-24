@@ -185,6 +185,11 @@ class LivesetMCP(ControlSurface):
         ops = req.get("ops")
         ops = [req] if ops is None else ops
         changes = any(o.get("op") not in READS + ("history", "reload") for o in ops)
+        # Live locks its window while a dialog is open, so that nobody changes the set behind it. A script still could,
+        # and Live crashes when, for example, a track disappears that the export window shows. Only answering is fine.
+        if any(o.get("op") not in READS and o.get("path") != "app" for o in ops):
+            if getattr(Live.Application.get_application(), "open_dialog_count", 0):
+                raise Refused("a dialog is open in Live. Finish or cancel it first; changing the set behind it can crash Live")
         song = self.song()
         if changes:
             song.begin_undo_step()

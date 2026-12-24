@@ -138,13 +138,6 @@ fn enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) }.as_bool()
 }
 
-/// Whether this Live has a dialog open. Quick enough to ask before every change.
-pub fn dialog_open(process: u32) -> bool {
-    all_windows()
-        .into_iter()
-        .any(|h| owner(h) == process && class(h) == LIVE && has_menu(h) && !enabled(h))
-}
-
 fn has_menu(h: HWND) -> bool {
     // SAFETY: plain query.
     !unsafe { GetMenu(h) }.is_invalid()
@@ -171,7 +164,7 @@ impl Screen {
         let main = all
             .into_iter()
             .filter(|h| owner(*h) == process)
-            .max_by_key(|h| (has_menu(*h), area(h)))
+            .max_by_key(|h| (has_menu(*h), !title(*h).is_empty(), area(h)))
             .context("Live has no window")?;
         // SAFETY: COM is started on this thread before it is used; starting it twice does no harm.
         let ui = unsafe {
@@ -210,7 +203,8 @@ impl Screen {
     /// none: Live switches its main window off while a dialog is open, and only then.
     pub fn dialog(&self) -> Option<Window> {
         let off = !enabled(self.main);
-        let extra: Vec<Window> = self.windows().into_iter().filter(|w| !w.main).collect();
+        // Live's second window has a menu bar of its own; dialogs and menus have none.
+        let extra: Vec<Window> = self.windows().into_iter().filter(|w| !w.main && !has_menu(w.handle)).collect();
         let own = |w: &&Window| [LIVE, "#32770"].contains(&class(w.handle).as_str());
         if off {
             // One dialog can open another; the first is switched off too then.
